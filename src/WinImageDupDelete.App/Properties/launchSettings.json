@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "WinImageDupDelete.App (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "WinImageDupDelete.App (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}
