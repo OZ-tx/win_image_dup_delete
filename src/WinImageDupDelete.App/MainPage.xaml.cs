@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using ILGPU.Runtime.Cuda;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
@@ -18,11 +19,21 @@ namespace WinImageDupDelete.App;
 
 public sealed partial class MainPage : Page
 {
+    private const int DefaultSimilarityThresholdPercent = 84;
+    private const int MinimumSimilarityThresholdPercent = 1;
+    private const int MaximumSimilarityThresholdPercent = 100;
     private readonly DuplicateScanner _scanner = new();
+    private readonly SimilarImageScanner _similarImageScanner = new();
     private readonly FileOrganizationService _organizationService = new();
     private readonly List<ToggleButton> _fileSelections = [];
+    private readonly List<SelectionGroup> _selectionGroups = [];
     private readonly List<ScanIssue> _issues = [];
     private IReadOnlyList<DuplicateGroup> _duplicateGroups = [];
+    private IReadOnlyList<SimilarImageGroup> _similarGroups = [];
+    private int _similarityThresholdPercent = DefaultSimilarityThresholdPercent;
+    private bool _useCudaWhenAvailable = true;
+    private bool _enableCpuOrbCropSearch;
+    private bool _enableCpuSsimComparison;
     private string? _selectedFolder;
     private string? _destinationFolder;
     private CancellationTokenSource? _scanCancellation;
@@ -30,6 +41,27 @@ public sealed partial class MainPage : Page
     public MainPage()
     {
         InitializeComponent();
+
+        var localSettings = ApplicationData.Current.LocalSettings.Values;
+        if (localSettings["SimilarityThresholdPercent"] is int savedThresholdPercent &&
+            savedThresholdPercent is >= MinimumSimilarityThresholdPercent and <= MaximumSimilarityThresholdPercent)
+        {
+            _similarityThresholdPercent = savedThresholdPercent;
+        }
+        else if (localSettings["SimilarityThreshold"] is int legacyHammingDistance && legacyHammingDistance is >= 1 and <= 24)
+        {
+            _similarityThresholdPercent = SimilarityThresholdPolicy.GetSimilarityPercent(legacyHammingDistance);
+        }
+
+        if (localSettings["UseCudaWhenAvailable"] is bool useCudaWhenAvailable)
+        {
+            _useCudaWhenAvailable = useCudaWhenAvailable;
+        }
+
+        _enableCpuOrbCropSearch = localSettings["CpuOrbCropSearchEnabled"] as bool? ?? false;
+        _enableCpuSsimComparison = localSettings["CpuSsimComparisonEnabled"] as bool? ?? false;
+
+        UpdateSimilaritySettingsButton();
 
         var databasePath = LocalAppDataDatabasePath.GetDatabasePath();
         new SqliteAnalysisResultStore(databasePath).Initialize();
@@ -56,6 +88,7 @@ public sealed partial class MainPage : Page
             SelectedFolderText.Text = _selectedFolder;
             StartScanButton.IsEnabled = true;
             _duplicateGroups = [];
+            _similarGroups = [];
             _issues.Clear();
             RenderGroups();
             RenderIssues();
@@ -89,6 +122,96 @@ public sealed partial class MainPage : Page
         }
     }
 
+    private async void SimilaritySettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        var thresholdValue = new TextBlock
+        {
+            Text = $"最低類似度: {_similarityThresholdPercent}%",
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        var thresholdSlider = new Slider
+        {
+            Minimum = MinimumSimilarityThresholdPercent,
+            Maximum = MaximumSimilarityThresholdPercent,
+            StepFrequency = 1,
+            Value = _similarityThresholdPercent,
+            Width = 360
+        };
+        thresholdSlider.ValueChanged += (_, args) =>
+        {
+            thresholdValue.Text = $"最低類似度: {(int)Math.Round(args.NewValue)}%（100%はpHash一致）";
+        };
+
+        var cudaToggle = new ToggleSwitch
+        {
+            Header = "CUDAが利用可能な場合に優先する",
+            IsOn = _useCudaWhenAvailable
+        };
+        var cpuOptions = new StackPanel { Spacing = 8, Visibility = _useCudaWhenAvailable ? Visibility.Collapsed : Visibility.Visible };
+        var orbToggle = new ToggleSwitch
+        {
+            Header = "CPU: ORB / Visual Vocabularyでトリミング候補を検索（RANSAC検証）",
+            IsOn = _enableCpuOrbCropSearch
+        };
+        var ssimToggle = new ToggleSwitch
+        {
+            Header = "CPU: pHash候補をSSIMで詳細比較",
+            IsOn = _enableCpuSsimComparison
+        };
+        cpuOptions.Children.Add(new TextBlock { Text = "CPUモードの追加分析", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        cpuOptions.Children.Add(orbToggle);
+        cpuOptions.Children.Add(ssimToggle);
+        cudaToggle.Toggled += (_, _) =>
+        {
+            cpuOptions.Visibility = cudaToggle.IsOn ? Visibility.Collapsed : Visibility.Visible;
+        };
+        var cudaStatus = new TextBlock
+        {
+            Text = "CUDAを無効にした場合やGPUを利用できない場合、しきい値が100%未満ならCPUでpHash類似度を計算します。100%ではpHash類似度計算を省略し、完全一致のみを扱います。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8
+        };
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new TextBlock { Text = "類似度のしきい値（%）", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        content.Children.Add(thresholdValue);
+        content.Children.Add(thresholdSlider);
+        content.Children.Add(new TextBlock
+        {
+            Text = "100%はpHash（知覚ハッシュ）が一致する画像です。ファイル内容の完全一致とは異なります。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8
+        });
+        content.Children.Add(new TextBlock { Text = "CUDA", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        content.Children.Add(cudaToggle);
+        content.Children.Add(cudaStatus);
+        content.Children.Add(cpuOptions);
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "類似画像設定",
+            Content = content,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "キャンセル",
+            DefaultButton = ContentDialogButton.Primary
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        _similarityThresholdPercent = (int)Math.Round(thresholdSlider.Value);
+        _useCudaWhenAvailable = cudaToggle.IsOn;
+        _enableCpuOrbCropSearch = orbToggle.IsOn;
+        _enableCpuSsimComparison = ssimToggle.IsOn;
+        var settings = ApplicationData.Current.LocalSettings.Values;
+        settings["SimilarityThresholdPercent"] = _similarityThresholdPercent;
+        settings["UseCudaWhenAvailable"] = _useCudaWhenAvailable;
+        settings["CpuOrbCropSearchEnabled"] = _enableCpuOrbCropSearch;
+        settings["CpuSsimComparisonEnabled"] = _enableCpuSsimComparison;
+        UpdateSimilaritySettingsButton();
+    }
+
     private async void StartScanButton_Click(object sender, RoutedEventArgs e)
     {
         if (_selectedFolder is null)
@@ -97,8 +220,11 @@ public sealed partial class MainPage : Page
         }
 
         _scanCancellation = new CancellationTokenSource();
+        CudaPerceptualHashComputer? cudaComputer = null;
+        string? cudaUnavailableReason = null;
         SetScanningState(true);
         _duplicateGroups = [];
+        _similarGroups = [];
         _issues.Clear();
         RenderGroups();
         RenderIssues();
@@ -112,24 +238,119 @@ public sealed partial class MainPage : Page
             var progress = new Progress<DuplicateScanProgress>(UpdateProgress);
             var result = await _scanner.ScanAsync(_selectedFolder, progress, _scanCancellation.Token);
             _duplicateGroups = result.Groups;
+
+            SimilarImageScanResult? similarityResult = null;
+            IPerceptualHashComputer? hashComputer = null;
+            string? similarityBackendName = null;
+            if (_useCudaWhenAvailable)
+            {
+                var cudaInitialization = await Task.Run(() =>
+                {
+                    var available = CudaPerceptualHashComputer.TryCreate(out var computer, out var reason);
+                    return (Available: available, Computer: computer, Reason: reason);
+                }, _scanCancellation.Token);
+                cudaComputer = cudaInitialization.Computer;
+                cudaUnavailableReason = cudaInitialization.Reason;
+                if (cudaInitialization.Available)
+                {
+                    hashComputer = cudaComputer;
+                }
+            }
+
+            if (hashComputer is null && SimilarityThresholdPolicy.ShouldRunCpuFallback(_similarityThresholdPercent))
+            {
+                hashComputer = new CpuPerceptualHashComputer();
+            }
+
+            if (hashComputer is not null)
+            {
+                similarityBackendName = hashComputer.BackendName;
+                var similarityProgress = new Progress<SimilarImageScanProgress>(UpdateSimilarityProgress);
+                try
+                {
+                    similarityResult = await _similarImageScanner.ScanAsync(
+                        result.ImagePaths,
+                        _similarityThresholdPercent,
+                        ImagePixelDecoder.Decode32By32RgbaAsync,
+                        similarityProgress,
+                        _scanCancellation.Token,
+                        hashComputer);
+                }
+                catch (Exception exception) when (
+                    hashComputer is CudaPerceptualHashComputer &&
+                    exception is CudaException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+                {
+                    cudaUnavailableReason = exception.Message;
+                    cudaComputer.Dispose();
+                    cudaComputer = null;
+                    if (SimilarityThresholdPolicy.ShouldRunCpuFallback(_similarityThresholdPercent))
+                    {
+                        hashComputer = new CpuPerceptualHashComputer();
+                        similarityBackendName = hashComputer.BackendName;
+                        similarityResult = await _similarImageScanner.ScanAsync(
+                            result.ImagePaths,
+                            _similarityThresholdPercent,
+                            ImagePixelDecoder.Decode32By32RgbaAsync,
+                            similarityProgress,
+                            _scanCancellation.Token,
+                            hashComputer);
+                    }
+                }
+            }
+
+            if (similarityResult is not null &&
+                _similarityThresholdPercent < MaximumSimilarityThresholdPercent &&
+                hashComputer is CpuPerceptualHashComputer &&
+                (_enableCpuOrbCropSearch || _enableCpuSsimComparison))
+            {
+                var advancedAnalyzer = new CpuAdvancedSimilarityAnalyzer();
+                var advancedResult = await advancedAnalyzer.AnalyzeAsync(
+                    similarityResult.AnalyzedImages,
+                    similarityResult.Groups,
+                    _similarityThresholdPercent,
+                    new CpuAdvancedSimilarityOptions(_enableCpuOrbCropSearch, _enableCpuSsimComparison),
+                    _scanCancellation.Token);
+                similarityResult = similarityResult with { Groups = advancedResult.Groups };
+                _issues.AddRange(advancedResult.Issues);
+            }
+
+            _similarGroups = similarityResult?.Groups ?? [];
             _issues.AddRange(result.Issues);
+            if (similarityResult is not null)
+            {
+                _issues.AddRange(similarityResult.Issues);
+            }
+
+            var similaritySummary = similarityResult is null
+                ? $"類似解析未実行（最低類似度100%、{(_useCudaWhenAvailable ? "CUDA利用不可" : "CUDA無効")}）"
+                : $"類似候補グループ {similarityResult.Groups.Count:N0} 件 / {similarityBackendName}";
             ScanSummaryText.Text =
-                $"画像ファイル {result.DiscoveredImageCount:N0} 件、ハッシュ計算 {result.HashedFileCount:N0} 件、" +
-                $"重複グループ {result.Groups.Count:N0} 件、エラー {result.Issues.Count:N0} 件。";
+                $"画像ファイル {result.DiscoveredImageCount:N0} 件、完全一致グループ {result.Groups.Count:N0} 件、" +
+                $"{similaritySummary}、エラー {_issues.Count:N0} 件。";
             RenderGroups();
             RenderIssues();
             UpdateMoveButtonState();
 
-            if (result.Issues.Count > 0)
+            if (_issues.Count > 0)
             {
                 ShowStatus(
                     "一部のファイルを確認できませんでした",
-                    $"{result.Issues.Count:N0} 件のエラーがあります。確認できた重複候補は表示しています。詳細はエラー一覧を確認してください。",
+                    $"{_issues.Count:N0} 件のエラーがあります。確認できた候補は表示しています。詳細はエラー一覧を確認してください。",
                     InfoBarSeverity.Warning);
             }
-            else if (result.Groups.Count == 0)
+            else if (similarityResult is null)
             {
-                ShowStatus("重複は見つかりませんでした", "選択フォルダー内に完全一致する画像ファイルはありません。", InfoBarSeverity.Success);
+                var reason = _useCudaWhenAvailable
+                    ? $"CUDAを初期化できませんでした: {cudaUnavailableReason ?? "CUDAが利用できません。"}"
+                    : "CUDA設定が無効です。";
+                ShowStatus(
+                    result.Groups.Count == 0 ? "完全一致は見つかりませんでした" : "完全一致スキャンが完了しました",
+                    $"最低類似度が100%のためCPU類似度計算は省略しました。{reason} pHash類似候補は表示していません。",
+                    InfoBarSeverity.Informational);
+            }
+            else if (result.Groups.Count == 0 && similarityResult.Groups.Count == 0)
+            {
+                ShowStatus("重複候補は見つかりませんでした", "選択フォルダー内に完全一致または設定したしきい値以内の類似候補はありません。", InfoBarSeverity.Success);
             }
             else
             {
@@ -148,10 +369,21 @@ public sealed partial class MainPage : Page
         }
         finally
         {
-            _scanCancellation.Dispose();
-            _scanCancellation = null;
-            SetScanningState(false);
-            ScanProgressBar.Visibility = Visibility.Collapsed;
+            try
+            {
+                cudaComputer?.Dispose();
+            }
+            catch (CudaException exception)
+            {
+                ShowStatus("CUDAリソースを解放できませんでした", exception.Message, InfoBarSeverity.Warning);
+            }
+            finally
+            {
+                _scanCancellation.Dispose();
+                _scanCancellation = null;
+                SetScanningState(false);
+                ScanProgressBar.Visibility = Visibility.Collapsed;
+            }
         }
     }
 
@@ -255,6 +487,13 @@ public sealed partial class MainPage : Page
             })
             .Where(group => group.Files.Count > 1)
             .ToArray();
+        _similarGroups = _similarGroups
+            .Select(group => group with
+            {
+                Files = group.Files.Where(match => !movedPaths.Contains(match.File.Path)).ToArray()
+            })
+            .Where(group => group.Files.Count > 1)
+            .ToArray();
         _issues.AddRange(operationErrors);
         RenderGroups();
         RenderIssues();
@@ -294,55 +533,93 @@ public sealed partial class MainPage : Page
             : $"{progress.Stage}: {progress.Completed:N0} / {progress.Total:N0} 件（同一サイズ候補 {progress.CandidateFileCount:N0} 件）";
     }
 
+    private void UpdateSimilarityProgress(SimilarImageScanProgress progress)
+    {
+        ScanProgressBar.IsIndeterminate = progress.Total == 0;
+        ScanProgressBar.Value = progress.Total == 0 ? 0 : progress.Completed * 100d / progress.Total;
+        ScanSummaryText.Text = progress.Total == 0
+            ? "類似画像を分析しています..."
+            : $"類似画像を分析中: {progress.Completed:N0} / {progress.Total:N0} 件";
+    }
+
     private void RenderGroups()
     {
         GroupResultsHost.Children.Clear();
+        SimilarResultsHost.Children.Clear();
         _fileSelections.Clear();
-        DuplicateGroupsHeading.Text = $"重複候補（{_duplicateGroups.Count:N0} グループ）";
+        _selectionGroups.Clear();
+        DuplicateGroupsHeading.Text = $"完全一致（{_duplicateGroups.Count:N0} グループ）";
+        SimilarGroupsHeading.Text = $"類似画像候補（{_similarGroups.Count:N0} グループ、最低類似度 {_similarityThresholdPercent}%）";
 
         foreach (var group in _duplicateGroups)
         {
-            var cards = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Padding = new Thickness(4) };
-            foreach (var file in group.Files)
-            {
-                cards.Children.Add(CreateFileCard(file));
-            }
+            AddSelectionGroup(
+                GroupResultsHost,
+                group.Files,
+                $"{group.Files.Count:N0} 件 / {FormatBytes(group.SizeBytes)} / SHA-256 {group.Sha256}",
+                null);
+        }
 
-            var groupContent = new StackPanel { Spacing = 8 };
-            groupContent.Children.Add(new TextBlock
-            {
-                Text = $"{group.Files.Count:N0} 件 / {FormatBytes(group.SizeBytes)} / SHA-256 {group.Sha256}",
-                TextWrapping = TextWrapping.Wrap,
-                Opacity = 0.8
-            });
-            groupContent.Children.Add(new ScrollViewer
-            {
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                HorizontalScrollMode = ScrollMode.Auto,
-                VerticalScrollMode = ScrollMode.Disabled,
-                Content = cards
-            });
-
-            GroupResultsHost.Children.Add(new Border
-            {
-                BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(12),
-                Child = groupContent
-            });
+        foreach (var group in _similarGroups)
+        {
+            var averageSimilarity = group.Files.Average(match => match.BestSimilarityPercent);
+            AddSelectionGroup(
+                SimilarResultsHost,
+                group.Files.Select(match => match.File).ToArray(),
+                $"{group.Files.Count:N0} 件 / 最良類似度の平均 {averageSimilarity:0}%（候補間の連結グループ。全ペアがしきい値内とは限りません）",
+                group.Files.ToDictionary(match => match.File.Path, match => $"類似度目安 {match.BestSimilarityPercent}%", StringComparer.OrdinalIgnoreCase));
         }
 
         if (_duplicateGroups.Count == 0)
         {
-            GroupResultsHost.Children.Add(new TextBlock { Text = "スキャン後、完全一致した画像のサムネイルがここに表示されます。" });
+            GroupResultsHost.Children.Add(new TextBlock { Text = "完全一致した画像はありません。" });
+        }
+
+        if (_similarGroups.Count == 0)
+        {
+            SimilarResultsHost.Children.Add(new TextBlock { Text = "設定したしきい値以内の類似候補はありません。" });
         }
 
         UpdateMoveButtonState();
     }
 
-    private ToggleButton CreateFileCard(DuplicateFile file)
+    private void AddSelectionGroup(
+        Panel host,
+        IReadOnlyList<DuplicateFile> files,
+        string description,
+        IReadOnlyDictionary<string, string>? fileDetails)
+    {
+        _selectionGroups.Add(new SelectionGroup(files));
+        var cards = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Padding = new Thickness(4) };
+        foreach (var file in files)
+        {
+            var detail = fileDetails is not null && fileDetails.TryGetValue(file.Path, out var value)
+                ? value
+                : null;
+            cards.Children.Add(CreateFileCard(file, detail));
+        }
+
+        var groupContent = new StackPanel { Spacing = 8 };
+        groupContent.Children.Add(new TextBlock { Text = description, TextWrapping = TextWrapping.Wrap, Opacity = 0.8 });
+        groupContent.Children.Add(new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            HorizontalScrollMode = ScrollMode.Auto,
+            VerticalScrollMode = ScrollMode.Disabled,
+            Content = cards
+        });
+        host.Children.Add(new Border
+        {
+            BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12),
+            Child = groupContent
+        });
+    }
+
+    private ToggleButton CreateFileCard(DuplicateFile file, string? detail)
     {
         var preview = new Grid
         {
@@ -396,6 +673,11 @@ public sealed partial class MainPage : Page
         cardContent.Children.Add(fileName);
         cardContent.Children.Add(filePath);
         cardContent.Children.Add(new TextBlock { Text = FormatBytes(file.SizeBytes), Opacity = 0.75 });
+        if (detail is not null)
+        {
+            cardContent.Children.Add(new TextBlock { Text = detail, Opacity = 0.75, TextWrapping = TextWrapping.Wrap });
+        }
+
         cardContent.Children.Add(selectionLabel);
         ToolTipService.SetToolTip(filePath, file.Path);
         var cardBorder = new Border
@@ -463,16 +745,44 @@ public sealed partial class MainPage : Page
 
         if (toggle.IsChecked == true)
         {
-            var group = _duplicateGroups.FirstOrDefault(candidate => candidate.Files.Any(file => file.Path == selectedFile.Path));
-            if (group is not null)
+            var wouldEmptyAGroup = _selectionGroups.Any(group =>
             {
-                var markedInGroup = _fileSelections.Count(card =>
-                    card.IsChecked == true && group.Files.Any(file => file.Path == ((DuplicateFile)card.Tag).Path));
-                if (!DuplicateSelectionPolicy.LeavesAtLeastOneFile(group.Files.Count, markedInGroup))
+                if (!group.Paths.Contains(selectedFile.Path, StringComparer.OrdinalIgnoreCase))
                 {
-                    toggle.IsChecked = false;
-                    ShowStatus("最後の1ファイルは残してください", "各重複グループから少なくとも1ファイルを残す必要があります。", InfoBarSeverity.Warning);
+                    return false;
                 }
+
+                var selectedPaths = _fileSelections
+                    .Where(card => card.IsChecked == true)
+                    .Select(card => ((DuplicateFile)card.Tag).Path)
+                    .Append(selectedFile.Path)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var selectedCount = group.Paths.Count(selectedPaths.Contains);
+                return !DuplicateSelectionPolicy.LeavesAtLeastOneFile(group.Paths.Count, selectedCount);
+            });
+            if (wouldEmptyAGroup)
+            {
+                toggle.IsChecked = false;
+                ShowStatus("最後の1ファイルは残してください", "各完全一致・類似候補グループから少なくとも1ファイルを残す必要があります。", InfoBarSeverity.Warning);
+                return;
+            }
+
+            foreach (var duplicateToggle in _fileSelections.Where(card =>
+                         string.Equals(((DuplicateFile)card.Tag).Path, selectedFile.Path, StringComparison.OrdinalIgnoreCase)))
+            {
+                if (!ReferenceEquals(duplicateToggle, toggle))
+                {
+                    duplicateToggle.IsChecked = true;
+                }
+            }
+        }
+        else
+        {
+            foreach (var duplicateToggle in _fileSelections.Where(card =>
+                         !ReferenceEquals(card, toggle) &&
+                         string.Equals(((DuplicateFile)card.Tag).Path, selectedFile.Path, StringComparison.OrdinalIgnoreCase)))
+            {
+                duplicateToggle.IsChecked = false;
             }
         }
 
@@ -489,6 +799,7 @@ public sealed partial class MainPage : Page
         var selectedFiles = _fileSelections
             .Where(toggle => toggle.IsChecked == true)
             .Select(toggle => (DuplicateFile)toggle.Tag)
+            .DistinctBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
             .ToArray();
         MarkedFilesSummaryText.Text = selectedFiles.Length == 0
             ? "整理対象はありません。画像カードをクリックして対象をマークしてください。"
@@ -503,10 +814,10 @@ public sealed partial class MainPage : Page
     private bool SelectionLeavesOneFilePerGroup(IReadOnlyCollection<DuplicateFile> selectedFiles)
     {
         var selectedPaths = selectedFiles.Select(file => file.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return _duplicateGroups.All(group =>
+        return _selectionGroups.All(group =>
         {
-            var markedCount = group.Files.Count(file => selectedPaths.Contains(file.Path));
-            return DuplicateSelectionPolicy.LeavesAtLeastOneFile(group.Files.Count, markedCount);
+            var markedCount = group.Paths.Count(selectedPaths.Contains);
+            return DuplicateSelectionPolicy.LeavesAtLeastOneFile(group.Paths.Count, markedCount);
         });
     }
 
@@ -533,6 +844,7 @@ public sealed partial class MainPage : Page
         CancelScanButton.IsEnabled = isScanning && _scanCancellation is not null;
         OperationModeComboBox.IsEnabled = !isScanning;
         ChooseDestinationButton.IsEnabled = !isScanning && OperationModeComboBox.SelectedIndex == 1;
+        SimilaritySettingsButton.IsEnabled = !isScanning;
         foreach (var toggle in _fileSelections)
         {
             toggle.IsEnabled = !isScanning;
@@ -546,6 +858,11 @@ public sealed partial class MainPage : Page
         {
             UpdateMoveButtonState();
         }
+    }
+
+    private void UpdateSimilaritySettingsButton()
+    {
+        SimilaritySettingsButton.Content = $"類似画像設定...（最低 {_similarityThresholdPercent}%）";
     }
 
     private void ShowStatus(string title, string message, InfoBarSeverity severity)
@@ -563,6 +880,14 @@ public sealed partial class MainPage : Page
                (!Path.IsPathRooted(relativePath) &&
                 relativePath != ".." &&
                 !relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal));
+    }
+
+    private sealed record SelectionGroup(IReadOnlyList<string> Paths)
+    {
+        public SelectionGroup(IReadOnlyList<DuplicateFile> files)
+            : this(files.Select(file => file.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray())
+        {
+        }
     }
 
     private static string FormatBytes(long bytes)

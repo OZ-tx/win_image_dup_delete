@@ -114,6 +114,10 @@ public sealed class DuplicateScanner
             }
         }
 
+        var imagePaths = filesBySize.Values
+            .SelectMany(paths => paths)
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
         var candidateFiles = filesBySize.Values
             .Where(paths => paths.Count > 1)
             .SelectMany(paths => paths)
@@ -173,6 +177,7 @@ public sealed class DuplicateScanner
             fullRootPath,
             discoveredImageCount,
             successfulHashes,
+            imagePaths,
             groups,
             issues.OrderBy(issue => issue.Path, StringComparer.OrdinalIgnoreCase).ToArray());
     }

@@ -12,7 +12,7 @@
         <StackPanel Padding="28" Spacing="16">
             <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="画像重複整理" />
             <TextBlock
-                Text="完全一致した画像を左右に見比べ、整理対象をマークしてから実行します。"
+                Text="完全一致した画像を左右に見比べ、整理対象をマークしてから実行します。類似画像解析はCUDA利用時のオプションです。"
                 TextWrapping="Wrap" />
 
             <Border BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="16">
@@ -30,6 +30,7 @@
                         <Button x:Name="ChooseDestinationButton" Click="ChooseDestinationButton_Click" Content="移動先を選択" IsEnabled="False" />
                         <TextBlock x:Name="DestinationFolderText" VerticalAlignment="Center" Text="移動先未選択" TextWrapping="Wrap" />
                     </StackPanel>
+                    <Button x:Name="SimilaritySettingsButton" Click="SimilaritySettingsButton_Click" Content="類似画像設定..." HorizontalAlignment="Left" />
                     <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
                         <Button x:Name="StartScanButton" Click="StartScanButton_Click" Content="スキャン開始" IsEnabled="False" />
                         <Button x:Name="CancelScanButton" Click="CancelScanButton_Click" Content="キャンセル" IsEnabled="False" />
@@ -43,9 +44,12 @@
             <Border BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="16">
                 <StackPanel Spacing="12">
                     <TextBlock FontSize="20" FontWeight="SemiBold" Text="2. 削除対象選択" />
-                    <TextBlock x:Name="DuplicateGroupsHeading" FontWeight="SemiBold" Text="重複候補" />
-                    <TextBlock Text="画像カードをクリックして整理対象にマークします。各グループで少なくとも1ファイルは残してください。カードを左右にスクロールして比較できます。" TextWrapping="Wrap" />
+                    <TextBlock x:Name="DuplicateGroupsHeading" FontWeight="SemiBold" Text="完全一致" />
                     <StackPanel x:Name="GroupResultsHost" Spacing="12" />
+                    <TextBlock x:Name="SimilarGroupsHeading" FontWeight="SemiBold" Text="類似画像候補" />
+                    <TextBlock Text="類似画像は候補表示です。内容を確認してから整理対象にマークしてください。" TextWrapping="Wrap" />
+                    <StackPanel x:Name="SimilarResultsHost" Spacing="12" />
+                    <TextBlock Text="画像カードをクリックして整理対象にマークします。各グループで少なくとも1ファイルは残してください。カードを左右にスクロールして比較できます。" TextWrapping="Wrap" />
                 </StackPanel>
             </Border>
 
