@@ -1,5 +1,7 @@
 <Solution>
-  <Project Path="src\WinImageDupDelete.App\WinImageDupDelete.App.csproj" />
+  <Project Path="src\WinImageDupDelete.App\WinImageDupDelete.App.csproj">
+    <Deploy />
+  </Project>
   <Project Path="src\WinImageDupDelete.Core\WinImageDupDelete.Core.csproj" />
   <Project Path="src\WinImageDupDelete.Infrastructure\WinImageDupDelete.Infrastructure.csproj" />
   <Project Path="tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj" />

@@ -8,37 +8,65 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d">
 
-    <!--
-        This is the main content area of your application.
-        Add your UI elements here — for example, controls, layouts, and data-bound views.
-        Use 'dotnet new winui-page' to create additional pages and navigate to them via
-        the Frame in MainWindow (RootFrame).
-    -->
-    <ScrollViewer>
-        <StackPanel Padding="32" Spacing="16">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Padding="28" Spacing="16">
+            <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="画像重複整理" />
             <TextBlock
-                Style="{StaticResource TitleTextBlockStyle}"
-                Text="画像重複整理" />
-            <TextBlock
-                Style="{StaticResource BodyTextBlockStyle}"
-                Text="Phase 0: アプリ基盤と保存先を初期化しました。完全一致スキャン機能は次の開発フェーズで追加します。"
+                Text="完全一致した画像を左右に見比べ、整理対象をマークしてから実行します。"
                 TextWrapping="Wrap" />
 
-            <InfoBar
-                IsOpen="True"
-                Severity="Informational"
-                Title="初期リリース"
-                Message="JPG / JPEG / PNG / WEBP / BMP / GIF / TIF / TIFF の完全一致を対象とします。類似画像判定はオプション機能です。" />
+            <Border BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="16">
+                <StackPanel Spacing="12">
+                    <TextBlock FontSize="20" FontWeight="SemiBold" Text="1. 事前設定" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="ChooseFolderButton" Click="ChooseFolderButton_Click" Content="スキャンするフォルダーを選択" />
+                        <TextBlock x:Name="SelectedFolderText" VerticalAlignment="Center" Text="スキャンするフォルダーを選択してください。" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <ComboBox x:Name="OperationModeComboBox" SelectedIndex="0" SelectionChanged="OperationModeComboBox_SelectionChanged" MinWidth="240">
+                            <ComboBoxItem Content="ごみ箱へ移動" />
+                            <ComboBoxItem Content="指定フォルダーへ移動" />
+                        </ComboBox>
+                        <Button x:Name="ChooseDestinationButton" Click="ChooseDestinationButton_Click" Content="移動先を選択" IsEnabled="False" />
+                        <TextBlock x:Name="DestinationFolderText" VerticalAlignment="Center" Text="移動先未選択" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
+                        <Button x:Name="StartScanButton" Click="StartScanButton_Click" Content="スキャン開始" IsEnabled="False" />
+                        <Button x:Name="CancelScanButton" Click="CancelScanButton_Click" Content="キャンセル" IsEnabled="False" />
+                    </StackPanel>
+                    <ProgressBar x:Name="ScanProgressBar" IsIndeterminate="True" Visibility="Collapsed" />
+                    <TextBlock x:Name="ScanSummaryText" TextWrapping="Wrap" />
+                    <InfoBar x:Name="StatusInfoBar" IsOpen="False" IsClosable="True" />
+                </StackPanel>
+            </Border>
 
-            <StackPanel Spacing="4">
-                <TextBlock FontWeight="SemiBold" Text="分析データベース" />
-                <TextBlock x:Name="DatabasePathText" TextWrapping="Wrap" />
-            </StackPanel>
+            <Border BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="16">
+                <StackPanel Spacing="12">
+                    <TextBlock FontSize="20" FontWeight="SemiBold" Text="2. 削除対象選択" />
+                    <TextBlock x:Name="DuplicateGroupsHeading" FontWeight="SemiBold" Text="重複候補" />
+                    <TextBlock Text="画像カードをクリックして整理対象にマークします。各グループで少なくとも1ファイルは残してください。カードを左右にスクロールして比較できます。" TextWrapping="Wrap" />
+                    <StackPanel x:Name="GroupResultsHost" Spacing="12" />
+                </StackPanel>
+            </Border>
 
-            <StackPanel Spacing="4">
-                <TextBlock FontWeight="SemiBold" Text="メモリ上限" />
-                <TextBlock x:Name="MemoryLimitStatusText" TextWrapping="Wrap" />
-            </StackPanel>
+            <Border BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="16">
+                <StackPanel Spacing="12">
+                    <TextBlock FontSize="20" FontWeight="SemiBold" Text="3. 削除実行" />
+                    <TextBlock x:Name="MarkedFilesSummaryText" Text="整理対象はありません。" TextWrapping="Wrap" />
+                    <Button x:Name="MoveSelectedButton" Click="MoveSelectedButton_Click" Content="マークしたファイルの削除・移動を実行" IsEnabled="False" HorizontalAlignment="Left" />
+                </StackPanel>
+            </Border>
+
+            <Expander x:Name="IssuesExpander" Header="スキャン・整理時のエラー">
+                <ItemsControl x:Name="IssuesList" />
+            </Expander>
+
+            <Expander Header="分析情報">
+                <StackPanel Spacing="4">
+                    <TextBlock x:Name="DatabasePathText" TextWrapping="Wrap" />
+                    <TextBlock x:Name="MemoryLimitStatusText" TextWrapping="Wrap" />
+                </StackPanel>
+            </Expander>
         </StackPanel>
     </ScrollViewer>
 </Page>
