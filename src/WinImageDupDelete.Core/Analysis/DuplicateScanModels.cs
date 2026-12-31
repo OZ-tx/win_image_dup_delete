@@ -17,5 +17,6 @@ public sealed record DuplicateScanResult(
     string RootPath,
     int DiscoveredImageCount,
     int HashedFileCount,
+    IReadOnlyList<string> ImagePaths,
     IReadOnlyList<DuplicateGroup> Groups,
     IReadOnlyList<ScanIssue> Issues);
