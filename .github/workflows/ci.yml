@@ -1,28 +1,34 @@
-name: CI and publish
+name: CI and security
 
 on:
-  push:
+  pull_request:
     branches:
-      - '**'
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
 
   # ============================================
-  # CI: Development branches
+  # Build, test and coverage
   # ============================================
 
   build-test-coverage:
     name: Build, test, and coverage
-    if: github.ref != 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 20
+
+    env:
+      EnableSourceLink: 'false'
 
     steps:
       - name: Check out source
@@ -37,7 +43,10 @@ jobs:
         run: dotnet --version
 
       - name: Restore
-        run: dotnet restore WinImageDupDelete.slnx -p:PublishReadyToRun=false
+        run: >-
+          dotnet restore WinImageDupDelete.slnx
+          -p:PublishReadyToRun=false
+          -p:EnableSourceLink=false
 
       - name: Build
         run: >-
@@ -45,6 +54,7 @@ jobs:
           --configuration Release
           --no-restore
           -p:PublishReadyToRun=false
+          -p:EnableSourceLink=false
 
       - name: Verify formatting
         run: >-
@@ -72,12 +82,11 @@ jobs:
           retention-days: 14
 
   # ============================================
-  # CodeQL: Development branches
+  # CodeQL
   # ============================================
 
   codeql:
     name: CodeQL analysis
-    if: github.ref != 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -85,6 +94,9 @@ jobs:
       actions: read
       contents: read
       security-events: write
+
+    env:
+      EnableSourceLink: 'false'
 
     steps:
       - name: Check out source
@@ -107,66 +119,23 @@ jobs:
           category: "/language:csharp"
 
   # ============================================
-  # Publish: main branch
+  # Dependency review
   # ============================================
 
-  publish:
-    name: Publish Windows EXE
-    if: github.ref == 'refs/heads/main'
-    runs-on: windows-latest
-    timeout-minutes: 30
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      pull-requests: read
 
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up .NET 10
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+      - name: Check dependency changes
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
-          dotnet-version: 10.0.x
-
-      - name: Show .NET SDK version
-        run: dotnet --version
-
-      - name: Publish single-file Windows x64 application
-        shell: pwsh
-        run: |
-          dotnet publish src/WinImageDupDelete.App/WinImageDupDelete.App.csproj `
-            --configuration Release `
-            --framework net10.0-windows10.0.17763.0 `
-            --runtime win-x64 `
-            --self-contained true `
-            --output "${{ github.workspace }}/publish/win-x64" `
-            -p:SingleFilePublish=true `
-            -p:Platform=x64 `
-            -p:PublishReadyToRun=false
-
-      - name: Verify single EXE
-        shell: pwsh
-        run: |
-          $publishDir = "${{ github.workspace }}/publish/win-x64"
-          $exe = Join-Path $publishDir "WinImageDupDelete.App.exe"
-
-          if (-not (Test-Path $exe)) {
-            throw "EXE file was not generated: $exe"
-          }
-
-          $exeFiles = @(Get-ChildItem $publishDir -Filter "*.exe" -File)
-
-          if ($exeFiles.Count -ne 1) {
-            throw "Expected exactly one EXE, found $($exeFiles.Count)"
-          }
-
-          $file = Get-Item $exe
-
-          Write-Host "Single-file EXE generated successfully"
-          Write-Host "File: $($file.Name)"
-          Write-Host "Size: $([math]::Round($file.Length / 1MB, 2)) MB"
-
-      - name: Upload Windows EXE
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: WinImageDupDelete-win-x64
-          path: publish/win-x64/WinImageDupDelete.App.exe
-          if-no-files-found: error
-          retention-days: 30
+          fail-on-severity: moderate
