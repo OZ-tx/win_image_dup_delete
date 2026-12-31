@@ -40,6 +40,34 @@ public sealed class CpuAdvancedSimilarityAnalyzerTests
     }
 
     [Fact]
+    public async Task AnalyzeAsync_PHashCandidateWithDifferentBlackAndWhiteEdgeStructure_IsRejected()
+    {
+        using var directory = new TemporaryDirectory();
+        var firstPath = Path.Combine(directory.Path, "circle-left.png");
+        var secondPath = Path.Combine(directory.Path, "circle-right.png");
+        using var firstImage = new Mat(160, 160, MatType.CV_8UC1, Scalar.White);
+        using var secondImage = new Mat(160, 160, MatType.CV_8UC1, Scalar.White);
+        Cv2.Circle(firstImage, new Point(40, 80), 20, Scalar.Black, -1);
+        Cv2.Circle(secondImage, new Point(120, 80), 20, Scalar.Black, -1);
+        Assert.True(Cv2.ImWrite(firstPath, firstImage));
+        Assert.True(Cv2.ImWrite(secondPath, secondImage));
+
+        var files = new[]
+        {
+            new DuplicateFile(firstPath, new FileInfo(firstPath).Length, "left-hash"),
+            new DuplicateFile(secondPath, new FileInfo(secondPath).Length, "right-hash")
+        };
+        var result = await new CpuAdvancedSimilarityAnalyzer().AnalyzeAsync(
+            CreateAnalyzedImages(files),
+            [CreateCandidateGroup(files)],
+            80,
+            new CpuAdvancedSimilarityOptions(EnableOrbCropSearch: false, EnableSsimComparison: false));
+
+        Assert.Empty(result.Groups);
+        Assert.Empty(result.Issues);
+    }
+
+    [Fact]
     public async Task AnalyzeAsync_OrbCropSearchEnabled_FindsGeometricallyMatchedCrop()
     {
         using var directory = new TemporaryDirectory();
@@ -69,12 +97,16 @@ public sealed class CpuAdvancedSimilarityAnalyzerTests
             new DuplicateFile(firstPath, new FileInfo(firstPath).Length, "full-hash"),
             new DuplicateFile(secondPath, new FileInfo(secondPath).Length, "crop-hash")
         };
+        var progress = new RecordingProgress();
         var result = await new CpuAdvancedSimilarityAnalyzer().AnalyzeAsync(
             CreateAnalyzedImages(files),
             [],
             1,
-            new CpuAdvancedSimilarityOptions(EnableOrbCropSearch: true, EnableSsimComparison: false));
+            new CpuAdvancedSimilarityOptions(EnableOrbCropSearch: true, EnableSsimComparison: false),
+            progress: progress);
 
+        Assert.Contains(progress.Reports, report => report.Stage == "ORB特徴を抽出中" && report.Total == 2);
+        Assert.Contains(progress.Reports, report => report.Stage == "ORB Visual Vocabularyを作成中" && report.Total == 0);
         var group = Assert.Single(result.Groups);
         Assert.Equal(2, group.Files.Count);
         Assert.Empty(result.Issues);
@@ -90,6 +122,16 @@ public sealed class CpuAdvancedSimilarityAnalyzerTests
         return new SimilarImageGroup(
             1,
             files.Select(file => new SimilarImageMatch(file, 95)).ToArray());
+    }
+
+    private sealed class RecordingProgress : IProgress<SimilarImageScanProgress>
+    {
+        public List<SimilarImageScanProgress> Reports { get; } = [];
+
+        public void Report(SimilarImageScanProgress value)
+        {
+            Reports.Add(value);
+        }
     }
 
     private sealed class TemporaryDirectory : IDisposable

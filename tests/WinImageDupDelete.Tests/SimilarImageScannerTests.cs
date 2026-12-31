@@ -59,6 +59,34 @@ public sealed class SimilarImageScannerTests
     }
 
     [Fact]
+    public async Task ScanAsync_ReportsProgressWhileGroupingPerceptualHashCandidates()
+    {
+        var root = CreateTemporaryDirectory();
+        var firstPath = Path.Combine(root, "first.jpg");
+        var secondPath = Path.Combine(root, "second.png");
+        File.WriteAllBytes(firstPath, [1, 2, 3]);
+        File.WriteAllBytes(secondPath, [4, 5, 6]);
+        var progress = new RecordingProgress();
+
+        try
+        {
+            await new SimilarImageScanner().ScanAsync(
+                [firstPath, secondPath],
+                84,
+                (_, _) => Task.FromResult(CreateHalfBlackHalfWhiteImage(16)),
+                progress,
+                hashComputer: new CpuPerceptualHashComputer());
+
+            Assert.Contains(progress.Reports, report => report.Stage == "pHash候補グループを整理中" && report.Total == 2);
+            Assert.Contains(progress.Reports, report => report.Stage == "類似画像グループを確定中" && report.Total == 0);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ScanAsync_UsesTheProvidedHashComputerInBatches()
     {
         var root = CreateTemporaryDirectory();
@@ -206,6 +234,16 @@ public sealed class SimilarImageScannerTests
         var path = Path.Combine(Path.GetTempPath(), $"WinImageDupDelete.Tests-{Guid.NewGuid():N}");
         Directory.CreateDirectory(path);
         return path;
+    }
+
+    private sealed class RecordingProgress : IProgress<SimilarImageScanProgress>
+    {
+        public List<SimilarImageScanProgress> Reports { get; } = [];
+
+        public void Report(SimilarImageScanProgress value)
+        {
+            Reports.Add(value);
+        }
     }
 
     private sealed class RecordingHashComputer : IPerceptualHashComputer

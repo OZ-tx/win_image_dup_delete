@@ -13,20 +13,25 @@ public sealed class CpuAdvancedSimilarityAnalyzer
     private const int MaximumCandidatesPerImage = 200;
     private const int MaximumCandidatePairs = 100_000;
     private const int DescriptorSize = 32;
+    private const int MinimumEdgeStructureSimilarityPercent = 35;
+    private const int SpatialGridSize = 4;
+    private const int MinimumOccupiedSpatialCells = 4;
+    private const double MinimumSpatialSpanRatio = 0.2;
 
     public Task<CpuAdvancedSimilarityResult> AnalyzeAsync(
         IReadOnlyList<AnalyzedSimilarImage> analyzedImages,
         IReadOnlyList<SimilarImageGroup> perceptualHashGroups,
         int minimumSimilarityPercent,
         CpuAdvancedSimilarityOptions options,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IProgress<SimilarImageScanProgress>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(analyzedImages);
         ArgumentNullException.ThrowIfNull(perceptualHashGroups);
         ArgumentNullException.ThrowIfNull(options);
         SimilarityThresholdPolicy.GetMaximumHammingDistance(minimumSimilarityPercent);
         return Task.Run(
-            () => Analyze(analyzedImages, perceptualHashGroups, minimumSimilarityPercent, options, cancellationToken),
+            () => Analyze(analyzedImages, perceptualHashGroups, minimumSimilarityPercent, options, cancellationToken, progress),
             cancellationToken);
     }
 
@@ -35,42 +40,53 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         IReadOnlyList<SimilarImageGroup> perceptualHashGroups,
         int minimumSimilarityPercent,
         CpuAdvancedSimilarityOptions options,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IProgress<SimilarImageScanProgress>? progress)
     {
         var files = analyzedImages.Select(image => image.File).ToArray();
         var hashesByPath = analyzedImages.ToDictionary(image => image.File.Path, image => image.PerceptualHash, StringComparer.OrdinalIgnoreCase);
         var issues = new Dictionary<string, ScanIssue>(StringComparer.OrdinalIgnoreCase);
         var confirmedGroups = new List<SimilarImageGroup>();
-        if (options.EnableSsimComparison)
-        {
-            AddSsimMatches(files, hashesByPath, perceptualHashGroups, minimumSimilarityPercent, confirmedGroups, issues, cancellationToken);
-        }
-        else
-        {
-            confirmedGroups.AddRange(perceptualHashGroups);
-        }
+        AddPerceptualHashMatches(
+            files,
+            hashesByPath,
+            perceptualHashGroups,
+            minimumSimilarityPercent,
+            options.EnableSsimComparison,
+            confirmedGroups,
+            issues,
+            cancellationToken,
+            progress);
 
         if (options.EnableOrbCropSearch)
         {
-            AddOrbCropMatches(files, hashesByPath, minimumSimilarityPercent, confirmedGroups, issues, cancellationToken);
+            AddOrbCropMatches(files, hashesByPath, minimumSimilarityPercent, confirmedGroups, issues, cancellationToken, progress);
         }
 
+        progress?.Report(new SimilarImageScanProgress(0, 0, "類似候補グループを統合中"));
+        cancellationToken.ThrowIfCancellationRequested();
         return new CpuAdvancedSimilarityResult(
             SimilarImageGroupMerger.Merge(confirmedGroups.ToArray()),
             issues.Values.OrderBy(issue => issue.Path, StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
-    private static void AddSsimMatches(
+    private static void AddPerceptualHashMatches(
         IReadOnlyList<DuplicateFile> files,
         IReadOnlyDictionary<string, ulong> hashesByPath,
         IReadOnlyList<SimilarImageGroup> groups,
         int minimumSimilarityPercent,
+        bool enableSsimComparison,
         ICollection<SimilarImageGroup> matches,
         IDictionary<string, ScanIssue> issues,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IProgress<SimilarImageScanProgress>? progress)
     {
         var filesByPath = files.ToDictionary(file => file.Path, StringComparer.OrdinalIgnoreCase);
         var comparedPairs = new HashSet<(string First, string Second)>(FilePairComparer.Instance);
+        var totalPairs = groups.Sum(group => (long)group.Files.Count * (group.Files.Count - 1) / 2);
+        var completedPairs = 0L;
+        var pairReportInterval = Math.Max(1, totalPairs / 100);
+        progress?.Report(new SimilarImageScanProgress(0, 0, "pHash候補のエッジ構造を比較中"));
         foreach (var group in groups)
         {
             for (var firstIndex = 0; firstIndex < group.Files.Count; firstIndex++)
@@ -78,6 +94,15 @@ public sealed class CpuAdvancedSimilarityAnalyzer
                 for (var secondIndex = firstIndex + 1; secondIndex < group.Files.Count; secondIndex++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    completedPairs++;
+                    if (completedPairs % pairReportInterval == 0 || completedPairs == totalPairs)
+                    {
+                        progress?.Report(new SimilarImageScanProgress(
+                            (int)Math.Min(completedPairs, int.MaxValue),
+                            (int)Math.Min(totalPairs, int.MaxValue),
+                            enableSsimComparison ? "pHash候補のエッジ・SSIMを比較中" : "pHash候補のエッジ構造を比較中"));
+                    }
+
                     var firstMatch = group.Files[firstIndex];
                     var secondMatch = group.Files[secondIndex];
                     var firstPath = firstMatch.File.Path;
@@ -92,11 +117,26 @@ public sealed class CpuAdvancedSimilarityAnalyzer
 
                     try
                     {
-                        var similarityPercent = CalculateSsimPercent(firstPath, secondPath);
-                        if (similarityPercent >= minimumSimilarityPercent)
+                        var edgeSimilarityPercent = CalculateEdgeStructureSimilarityPercent(firstPath, secondPath);
+                        if (edgeSimilarityPercent is null || edgeSimilarityPercent < MinimumEdgeStructureSimilarityPercent)
                         {
-                            matches.Add(CreatePairGroup(firstMatch.File, secondMatch.File, hashesByPath[firstPath], similarityPercent));
+                            continue;
                         }
+
+                        var similarityPercent = SimilarityThresholdPolicy.GetSimilarityPercent(
+                            PerceptualHash.GetHammingDistance(hashesByPath[firstPath], hashesByPath[secondPath]));
+                        if (enableSsimComparison)
+                        {
+                            var ssimPercent = CalculateSsimPercent(firstPath, secondPath);
+                            if (ssimPercent < minimumSimilarityPercent)
+                            {
+                                continue;
+                            }
+
+                            similarityPercent = Math.Min(similarityPercent, ssimPercent);
+                        }
+
+                        matches.Add(CreatePairGroup(firstMatch.File, secondMatch.File, hashesByPath[firstPath], similarityPercent));
                     }
                     catch (Exception exception) when (IsImageProcessingException(exception))
                     {
@@ -114,11 +154,14 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         int minimumSimilarityPercent,
         ICollection<SimilarImageGroup> matches,
         IDictionary<string, ScanIssue> issues,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IProgress<SimilarImageScanProgress>? progress)
     {
         var imageFeatures = new List<ImageFeatures>(files.Count);
         using var orb = ORB.Create(MaximumOrbFeaturesPerImage, 1.2f, 8);
-        foreach (var file in files)
+        progress?.Report(new SimilarImageScanProgress(0, files.Count, "ORB特徴を抽出中"));
+        var imageReportInterval = Math.Max(1, files.Count / 100);
+        foreach (var (file, fileIndex) in files.Select((file, index) => (file, index)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
@@ -140,18 +183,31 @@ public sealed class CpuAdvancedSimilarityAnalyzer
                     binaryDescriptors[row] = descriptor;
                 }
 
-                imageFeatures.Add(new ImageFeatures(file, keypoints.Take(descriptorRows).Select(point => point.Pt).ToArray(), binaryDescriptors));
+                imageFeatures.Add(new ImageFeatures(
+                    file,
+                    gray.Width,
+                    gray.Height,
+                    keypoints.Take(descriptorRows).Select(point => point.Pt).ToArray(),
+                    binaryDescriptors));
             }
             catch (Exception exception) when (IsImageProcessingException(exception))
             {
                 AddIssue(issues, file.Path, exception.Message);
-                imageFeatures.Add(new ImageFeatures(file, [], []));
+                imageFeatures.Add(new ImageFeatures(file, 0, 0, [], []));
+            }
+
+            if ((fileIndex + 1) % imageReportInterval == 0 || fileIndex + 1 == files.Count)
+            {
+                progress?.Report(new SimilarImageScanProgress(fileIndex + 1, files.Count, "ORB特徴を抽出中"));
             }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        progress?.Report(new SimilarImageScanProgress(0, 0, "ORB Visual Vocabularyを作成中"));
         var usableImages = imageFeatures.Where(image => image.Descriptors.Length >= 4).ToArray();
         if (usableImages.Length < 2)
         {
+            progress?.Report(new SimilarImageScanProgress(files.Count, files.Count, "ORB候補検索を完了"));
             return;
         }
 
@@ -174,6 +230,7 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         var vocabularySamples = vocabularySampleList.ToArray();
         if (vocabularySamples.Length < 2)
         {
+            progress?.Report(new SimilarImageScanProgress(files.Count, files.Count, "ORB候補検索を完了"));
             return;
         }
 
@@ -182,11 +239,14 @@ public sealed class CpuAdvancedSimilarityAnalyzer
             image => image.File.Path,
             image => BuildHistogram(image.Descriptors, vocabulary),
             StringComparer.OrdinalIgnoreCase);
+        progress?.Report(new SimilarImageScanProgress(0, 0, "ORBトリミング候補を検索中"));
         var candidatePairs = FindVisualVocabularyCandidates(usableImages, histograms, cancellationToken);
-
-        foreach (var (firstIndex, secondIndex) in candidatePairs)
+        progress?.Report(new SimilarImageScanProgress(0, candidatePairs.Count, "ORB/RANSAC候補を検証中"));
+        var candidateReportInterval = Math.Max(1, candidatePairs.Count / 100);
+        for (var candidateIndex = 0; candidateIndex < candidatePairs.Count; candidateIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var (firstIndex, secondIndex) = candidatePairs[candidateIndex];
             var first = usableImages[firstIndex];
             var second = usableImages[secondIndex];
             if (string.Equals(first.File.Sha256, second.File.Sha256, StringComparison.OrdinalIgnoreCase))
@@ -198,6 +258,11 @@ public sealed class CpuAdvancedSimilarityAnalyzer
             if (score is int similarityPercent && similarityPercent >= minimumSimilarityPercent)
             {
                 matches.Add(CreatePairGroup(first.File, second.File, hashesByPath[first.File.Path], similarityPercent));
+            }
+
+            if ((candidateIndex + 1) % candidateReportInterval == 0 || candidateIndex + 1 == candidatePairs.Count)
+            {
+                progress?.Report(new SimilarImageScanProgress(candidateIndex + 1, candidatePairs.Count, "ORB/RANSAC候補を検証中"));
             }
         }
     }
@@ -428,7 +493,84 @@ public sealed class CpuAdvancedSimilarityAnalyzer
             return null;
         }
 
+        var firstInliers = new List<Point2f>(inlierCount);
+        var secondInliers = new List<Point2f>(inlierCount);
+        var maskLength = inlierMask.Rows * inlierMask.Cols;
+        for (var index = 0; index < maskLength; index++)
+        {
+            var maskValue = inlierMask.Rows == 1
+                ? inlierMask.At<byte>(0, index)
+                : inlierMask.At<byte>(index, 0);
+            if (maskValue != 0)
+            {
+                firstInliers.Add(new Point2f((float)sourcePoints[index].X, (float)sourcePoints[index].Y));
+                secondInliers.Add(new Point2f((float)destinationPoints[index].X, (float)destinationPoints[index].Y));
+            }
+        }
+
+        if (!HasSufficientSpatialDistribution(firstInliers, first.Width, first.Height) ||
+            !HasSufficientSpatialDistribution(secondInliers, second.Width, second.Height))
+        {
+            return null;
+        }
+
         return (int)Math.Round(Math.Clamp(inlierCount * 100d / first.Descriptors.Length, 0, 100));
+    }
+
+    private static bool HasSufficientSpatialDistribution(IReadOnlyList<Point2f> inliers, int imageWidth, int imageHeight)
+    {
+        if (inliers.Count < 8 || imageWidth <= 0 || imageHeight <= 0)
+        {
+            return false;
+        }
+
+        var minimumX = inliers.Min(point => point.X);
+        var maximumX = inliers.Max(point => point.X);
+        var minimumY = inliers.Min(point => point.Y);
+        var maximumY = inliers.Max(point => point.Y);
+        if ((maximumX - minimumX) / imageWidth < MinimumSpatialSpanRatio ||
+            (maximumY - minimumY) / imageHeight < MinimumSpatialSpanRatio)
+        {
+            return false;
+        }
+
+        var occupiedCells = inliers
+            .Select(point => (
+                X: Math.Clamp((int)(point.X * SpatialGridSize / imageWidth), 0, SpatialGridSize - 1),
+                Y: Math.Clamp((int)(point.Y * SpatialGridSize / imageHeight), 0, SpatialGridSize - 1)))
+            .Distinct()
+            .Count();
+        return occupiedCells >= MinimumOccupiedSpatialCells;
+    }
+
+    private static int? CalculateEdgeStructureSimilarityPercent(string firstPath, string secondPath)
+    {
+        using var first = LoadSsimImage(firstPath);
+        using var second = LoadSsimImage(secondPath);
+        using var firstEdges = new Mat();
+        using var secondEdges = new Mat();
+        Cv2.Canny(first, firstEdges, 60, 160);
+        Cv2.Canny(second, secondEdges, 60, 160);
+
+        using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));
+        using var firstDilated = new Mat();
+        using var secondDilated = new Mat();
+        Cv2.Dilate(firstEdges, firstDilated, kernel);
+        Cv2.Dilate(secondEdges, secondDilated, kernel);
+
+        var firstEdgeCount = Cv2.CountNonZero(firstEdges);
+        var secondEdgeCount = Cv2.CountNonZero(secondEdges);
+        if (firstEdgeCount < 12 || secondEdgeCount < 12)
+        {
+            return null;
+        }
+
+        using var intersection = new Mat();
+        Cv2.BitwiseAnd(firstDilated, secondDilated, intersection);
+        var intersectionCount = Cv2.CountNonZero(intersection);
+        return (int)Math.Round(
+            Math.Clamp(2d * intersectionCount / (firstEdgeCount + secondEdgeCount), 0, 1) * 100,
+            MidpointRounding.AwayFromZero);
     }
 
     private static int CalculateSsimPercent(string firstPath, string secondPath)
@@ -555,7 +697,7 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         return ((long)first << 32) | (uint)second;
     }
 
-    private sealed record ImageFeatures(DuplicateFile File, Point2f[] Keypoints, byte[][] Descriptors);
+    private sealed record ImageFeatures(DuplicateFile File, int Width, int Height, Point2f[] Keypoints, byte[][] Descriptors);
 
     private sealed class FilePairComparer : IEqualityComparer<(string First, string Second)>
     {

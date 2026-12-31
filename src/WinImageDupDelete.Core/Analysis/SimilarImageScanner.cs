@@ -27,7 +27,7 @@ public sealed class SimilarImageScanner
         var issues = new ConcurrentBag<ScanIssue>();
         var computer = hashComputer ?? new CpuPerceptualHashComputer();
         var completed = 0;
-        progress?.Report(new SimilarImageScanProgress(0, imagePaths.Count));
+        progress?.Report(new SimilarImageScanProgress(0, imagePaths.Count, "類似画像を分析中"));
 
         for (var batchStart = 0; batchStart < imagePaths.Count; batchStart += ImageBatchSize)
         {
@@ -69,10 +69,10 @@ public sealed class SimilarImageScanner
             }
 
             completed += batchLength;
-            progress?.Report(new SimilarImageScanProgress(completed, imagePaths.Count));
+            progress?.Report(new SimilarImageScanProgress(completed, imagePaths.Count, "類似画像を分析中"));
         }
 
-        var groups = FindGroups(files.ToArray(), maximumHammingDistance);
+        var groups = FindGroups(files.ToArray(), maximumHammingDistance, progress, cancellationToken);
         return new SimilarImageScanResult(
             imagePaths.Count,
             files.Count,
@@ -122,16 +122,23 @@ public sealed class SimilarImageScanner
             pixels);
     }
 
-    private static IReadOnlyList<SimilarImageGroup> FindGroups(AnalyzedSimilarImage[] images, int maximumHammingDistance)
+    private static IReadOnlyList<SimilarImageGroup> FindGroups(
+        AnalyzedSimilarImage[] images,
+        int maximumHammingDistance,
+        IProgress<SimilarImageScanProgress>? progress,
+        CancellationToken cancellationToken)
     {
+        progress?.Report(new SimilarImageScanProgress(0, images.Length, "pHash候補グループを整理中"));
         var disjointSet = new DisjointSet(images.Length);
         var bestDistances = new int[images.Length];
         Array.Fill(bestDistances, int.MaxValue);
         var tree = new HammingBallTree();
         var matches = 0;
 
+        var reportInterval = Math.Max(1, images.Length / 100);
         for (var index = 0; index < images.Length; index++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var current = images[index];
             foreach (var candidateIndex in tree.FindWithinDistance(current.PerceptualHash, maximumHammingDistance))
             {
@@ -149,8 +156,14 @@ public sealed class SimilarImageScanner
             }
 
             tree.Add(current.PerceptualHash, index);
+            if ((index + 1) % reportInterval == 0 || index + 1 == images.Length)
+            {
+                progress?.Report(new SimilarImageScanProgress(index + 1, images.Length, "pHash候補グループを整理中"));
+            }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        progress?.Report(new SimilarImageScanProgress(0, 0, "類似画像グループを確定中"));
         if (matches == 0)
         {
             return [];

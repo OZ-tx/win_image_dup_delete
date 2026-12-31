@@ -262,10 +262,10 @@ public sealed partial class MainPage : Page
                 hashComputer = new CpuPerceptualHashComputer();
             }
 
+            var similarityProgress = new Progress<SimilarImageScanProgress>(UpdateSimilarityProgress);
             if (hashComputer is not null)
             {
                 similarityBackendName = hashComputer.BackendName;
-                var similarityProgress = new Progress<SimilarImageScanProgress>(UpdateSimilarityProgress);
                 try
                 {
                     similarityResult = await _similarImageScanner.ScanAsync(
@@ -298,18 +298,21 @@ public sealed partial class MainPage : Page
                 }
             }
 
-            if (similarityResult is not null &&
-                _similarityThresholdPercent < MaximumSimilarityThresholdPercent &&
-                hashComputer is CpuPerceptualHashComputer &&
-                (_enableCpuOrbCropSearch || _enableCpuSsimComparison))
+            if (similarityResult is not null)
             {
+                var isCpuMode = hashComputer is CpuPerceptualHashComputer;
+                var allowOptionalCpuAnalysis = isCpuMode &&
+                    _similarityThresholdPercent < MaximumSimilarityThresholdPercent;
                 var advancedAnalyzer = new CpuAdvancedSimilarityAnalyzer();
                 var advancedResult = await advancedAnalyzer.AnalyzeAsync(
                     similarityResult.AnalyzedImages,
                     similarityResult.Groups,
                     _similarityThresholdPercent,
-                    new CpuAdvancedSimilarityOptions(_enableCpuOrbCropSearch, _enableCpuSsimComparison),
-                    _scanCancellation.Token);
+                    new CpuAdvancedSimilarityOptions(
+                        allowOptionalCpuAnalysis && _enableCpuOrbCropSearch,
+                        allowOptionalCpuAnalysis && _enableCpuSsimComparison),
+                    _scanCancellation.Token,
+                    similarityProgress);
                 similarityResult = similarityResult with { Groups = advancedResult.Groups };
                 _issues.AddRange(advancedResult.Issues);
             }
@@ -538,8 +541,8 @@ public sealed partial class MainPage : Page
         ScanProgressBar.IsIndeterminate = progress.Total == 0;
         ScanProgressBar.Value = progress.Total == 0 ? 0 : progress.Completed * 100d / progress.Total;
         ScanSummaryText.Text = progress.Total == 0
-            ? "類似画像を分析しています..."
-            : $"類似画像を分析中: {progress.Completed:N0} / {progress.Total:N0} 件";
+            ? $"{progress.Stage}..."
+            : $"{progress.Stage}: {progress.Completed:N0} / {progress.Total:N0} 件";
     }
 
     private void RenderGroups()

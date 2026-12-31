@@ -6,7 +6,7 @@ public sealed record SimilarImageGroup(ulong PerceptualHash, IReadOnlyList<Simil
 
 public sealed record AnalyzedSimilarImage(DuplicateFile File, ulong PerceptualHash);
 
-public sealed record SimilarImageScanProgress(int Completed, int Total);
+public sealed record SimilarImageScanProgress(int Completed, int Total, string Stage);
 
 public sealed record SimilarImageScanResult(
     int AnalyzedFileCount,

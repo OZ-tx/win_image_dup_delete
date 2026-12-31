@@ -16,11 +16,11 @@ WinUI 3 / C# / .NET 10 / MSIX、SQLite基盤、レイヤー分離、画像形式
 
 ### Phase 1：完全一致MVP（実装済み）
 
-再帰スキャン、サイズ絞り込みとSHA-256、最大4並列処理、安全なファイル整理、サムネイル比較と選択UIを実装。アプリビルドと36件の自動テストが成功。詳細と確認状況は[仕様書](docs/specification.md)を参照。
+再帰スキャン、サイズ絞り込みとSHA-256、最大4並列処理、安全なファイル整理、サムネイル比較と選択UIを実装。自動テストを整備。詳細と確認状況は[仕様書](docs/specification.md)を参照。
 
 ### Phase 2：類似画像判定（オプション、実装済み）
 
-DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索に加え、CPUモードでは設定画面からORB/Visual Vocabularyによるトリミング候補検索とSSIM詳細比較を個別に有効化できます。100%しきい値はpHash一致を表し、追加の類似解析は実行しません。ビルド・機能テストの状況は[仕様書](docs/specification.md)を参照。
+DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索に加え、pHash候補にはCPUでエッジ構造検証を適用します。CPUモードでは設定画面からORB/Visual Vocabularyによるトリミング候補検索とSSIM詳細比較を個別に有効化できます。100%しきい値では類似解析を実行しません。ビルド・機能テストの状況は[仕様書](docs/specification.md)を参照。
 
 ### Phase 3：DBキャッシュと再実行の高速化（未着手）
 
@@ -45,9 +45,9 @@ DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索に加�
 
 ### GitHub Actions
 
-- `.github/workflows/ci.yml`は`main`を対象とするPull Requestの作成・更新時と、`main`へのpush時（Pull Requestのマージを含む）にWindows上のReleaseビルド、書式検証、xUnitテスト、Coberturaカバレッジartifactの生成を行う。cronや手動実行では起動しない。
-- CodeQLでC#コードを解析し、Pull Requestと`main`へのpush時にセキュリティ検査を実行する。
-- Pull Requestでは依存関係レビューを行い、中程度以上の既知脆弱性を含む依存更新を失敗として扱う。
+- `.github/workflows/ci.yml`は`main`向けPull Requestの作成・更新・再オープン時に、Windows上のReleaseビルド、書式検証、CUDA実機テストを除くxUnitテスト、Coberturaカバレッジartifactの生成を行う。CodeQLと依存関係レビューもPR時に実行する。PRのないブランチへのpushや`main`へのpushでは、このCIワークフローは起動しない。
+- `.github/workflows/publish.yml`は`main`へのpush時（通常はPRマージ後）にWindows x64向け単一EXEを発行し、Actions artifactとして保存する。
+- workflowでの回避策やチェックの実行結果など、GitHub Actionsのトラブルシューティングと未確認事項は[開発ガイド](docs/development.md)を参照。
 - リポジトリ設定でDependency graphとCode scanning/CodeQLを有効にする。Branch protectionまたはRulesetで`Build, test, and coverage`、`CodeQL analysis`、`Dependency review`をRequired status checksに指定する。
 - GitHub Actionsの`coverage-report` artifactからCobertura形式のレポートをダウンロードできる。PRコメントへの自動投稿やカバレッジ率の閾値は設定していない。
 
