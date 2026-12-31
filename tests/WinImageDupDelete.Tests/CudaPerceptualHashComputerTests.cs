@@ -7,6 +7,7 @@ namespace WinImageDupDelete.Tests;
 public sealed class CudaPerceptualHashComputerTests
 {
     [Fact]
+    [Trait("Category", "RequiresCuda")]
     public void ComputeHashes_MatchesCpuBackendOnCudaDevice()
     {
         if (!CudaPerceptualHashComputer.TryCreate(out var cudaComputer, out var unavailableReason))

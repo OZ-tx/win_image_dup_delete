@@ -69,6 +69,7 @@ jobs:
           --configuration Release
           --no-build
           --no-restore
+          --filter "Category!=RequiresCuda"
           --collect:"XPlat Code Coverage"
           --results-directory TestResults
 
@@ -79,7 +80,7 @@ jobs:
           name: coverage-report
           path: TestResults/**/coverage.cobertura.xml
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 180
 
   # ============================================
   # CodeQL

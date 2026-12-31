@@ -1,0 +1,79 @@
+name: Publish Windows application
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+
+  publish:
+    name: Publish Windows EXE
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    env:
+      EnableSourceLink: 'false'
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Show .NET SDK version
+        run: dotnet --version
+
+      - name: Publish single-file Windows x64 application
+        shell: pwsh
+        run: |
+          dotnet publish src/WinImageDupDelete.App/WinImageDupDelete.App.csproj `
+            --configuration Release `
+            --framework net10.0-windows10.0.17763.0 `
+            --runtime win-x64 `
+            --self-contained true `
+            --output "${{ github.workspace }}/publish/win-x64" `
+            -p:Platform=x64 `
+            -p:SingleFilePublish=true `
+            -p:WindowsPackageType=None `
+            -p:WindowsAppSDKSelfContained=true `
+            -p:EnableMsixTooling=true `
+            -p:PublishSingleFile=true `
+            -p:IncludeAllContentForSelfExtract=true `
+            -p:PublishTrimmed=false `
+            -p:PublishReadyToRun=false `
+            -p:EnableSourceLink=false
+
+      - name: Verify EXE exists
+        shell: pwsh
+        run: |
+          $publishDir = "${{ github.workspace }}/publish/win-x64"
+          $exe = Join-Path $publishDir "WinImageDupDelete.App.exe"
+
+          if (-not (Test-Path $exe)) {
+            throw "EXE file was not generated: $exe"
+          }
+
+          $file = Get-Item $exe
+
+          Write-Host "EXE generated successfully"
+          Write-Host "File: $($file.Name)"
+          Write-Host "Size: $([math]::Round($file.Length / 1MB, 2)) MB"
+
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: WinImageDupDelete-win-x64
+          path: publish/win-x64/WinImageDupDelete.App.exe
+          if-no-files-found: error
+          retention-days: 30
