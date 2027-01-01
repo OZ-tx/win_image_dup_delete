@@ -1,7 +1,7 @@
 # 開発環境とデバッグ
 
 > 対象: `OZ-tx/win_image_dup_delete`  
-> 対象技術: C# / .NET 10 / WinUI 3 / GitHub Actions / xUnit / CodeQL  
+> 対象技術: C# / .NET 11 / WinUI 3 / GitHub Actions / xUnit / CodeQL<br>
 > 記録の性質: 発生ログ、現行workflowの設定、および再実行の確認状況を整理したもの。設定ファイルで確認できた対応と、Actions実行ログで成功を確認できた結果は区別して記載する。
 
 ## 1. 背景と目標
@@ -19,11 +19,12 @@
 | ソリューション | `WinImageDupDelete.slnx` |
 | アプリ | `src/WinImageDupDelete.App/WinImageDupDelete.App.csproj` |
 | テスト | `tests/WinImageDupDelete.Tests/WinImageDupDelete.Tests.csproj` |
-| 対象フレームワーク | `net10.0-windows10.0.17763.0` |
+| 対象フレームワーク | アプリ: `net11.0-windows10.0.17763.0`、Core・Infrastructure・テスト: `net11.0` |
 | ターゲットCPU | `win-x86`, `win-x64`, `win-arm64` |
 | Windows App SDK | `2.7.2`（提示されたcsproj） |
 | CIランナー | `windows-latest`（ビルド・CodeQL）、`ubuntu-latest`（Dependency review） |
-| エラーログの.NET SDK | `10.0.405` |
+| 現在のSDK設定 | `global.json`で`11.0.101`、`latestFeature`ロールフォワードを指定 |
+| 過去のエラーログの.NET SDK | `10.0.405` |
 
 アプリは`UseWinUI=true`、`EnableMsixTooling=true`。Releaseの`PublishReadyToRun`はcsproj上で`true`、`PublishTrimmed=false`。MSIX関連の開発設定を維持しつつ、配布時のみ非パッケージ・自己完結型を指定する方針。
 
@@ -189,7 +190,7 @@ on:
 ### 4.3 CI処理順
 
 1. `actions/checkout`でソースを取得。
-2. `actions/setup-dotnet`で.NET 10を用意。
+2. `actions/setup-dotnet`で`global.json`に基づく.NET SDKを用意。CodeQL・発行ジョブでも同じファイルを参照する。
 3. `dotnet restore`に`-p:PublishReadyToRun=false`と`-p:EnableSourceLink=false`を指定。
 4. `dotnet build --configuration Release --no-restore`にも同じ2つのプロパティを指定。
 5. `dotnet format --verify-no-changes --no-restore`。
@@ -205,9 +206,9 @@ on:
 - 現行workflowの主な発行コマンド:
 
 ```powershell
-dotnet publish src/WinImageDupDelete.App/WinImageDupDelete.App.csproj `
+dotnet publish src\WinImageDupDelete.App\WinImageDupDelete.App.csproj `
   --configuration Release `
-  --framework net10.0-windows10.0.17763.0 `
+  --framework net11.0-windows10.0.17763.0 `
   --runtime win-x64 `
   --self-contained true `
   --output publish/win-x64 `
@@ -225,6 +226,7 @@ dotnet publish src/WinImageDupDelete.App/WinImageDupDelete.App.csproj `
 
 - `WinImageDupDelete.App.exe`の存在を確認後、`WinImageDupDelete-win-x64`という名前でEXEのみをArtifactへ保存する設定。
 - Windows App SDKの単一ファイル方式は、**配布するEXEが1つ**でも、初回起動時に依存ファイルを展開する方式。展開不要の完全単一バイナリとは異なる。
+- .NET 11で同等のローカル発行とEXE生成を確認した。現在の`IncludeAllContentForSelfExtract=true`では`NETSDK1244`警告が出る。既存の展開方式を維持しており、変更には別途互換性と起動の確認が必要。
 - 発行workflowとEXE存在確認は実装済み。**Actions上の発行成功、Artifactの取得、および別PCでの起動は要検証。**
 
 ## 6. Rulesetとセキュリティ
@@ -306,13 +308,13 @@ Dependency graphは有効化済み。Dependabot alertsは推奨したが有効�
 dotnet build src\WinImageDupDelete.App\WinImageDupDelete.App.csproj --configuration Release --no-restore -p:UseSharedCompilation=false -p:PublishReadyToRun=false -p:EnableSourceLink=false
 ```
 
-ローカルで上記ビルドを確認した。GitHub ActionsのCodeQL Analyzeが成功するかは修正を反映した後の実行で確認する。なお、現在の`global.json`は.NET 11 SDKを指定する一方、CodeQLを含むworkflowは.NET 10をセットアップしているため、ランナーに必要な.NET 11 SDKがあることも確認する。
+ローカルで上記ビルドを確認した。CI・CodeQL・発行は`global.json`に基づく.NET 11 SDKのセットアップに変更しているが、GitHub Actionsでの実行結果は変更を反映した後に確認する。
 
 ### `The project needs to be deployed before we can debug`
 
 MSIXデバッグに必要な配置が構成されていない。Configuration Managerでアプリプロジェクトの**Deploy**を有効にし、ソリューション内のアプリプロジェクトに`<Deploy />`があることを確認する。設定変更後はソリューションを再読み込みする。
 
-### `NETSDK1047`（assetsに`net10.0-windows.../win-x64`などのターゲットがない）
+### `NETSDK1047`（assetsに`net11.0-windows.../win-x64`などのターゲットがない）
 
 ビルドで要求されたRIDがNuGet復元の資産ファイルに含まれていない。アプリの`.csproj`に使用するRIDが`RuntimeIdentifiers`として宣言されているか確認し、復元してから再ビルドする。
 

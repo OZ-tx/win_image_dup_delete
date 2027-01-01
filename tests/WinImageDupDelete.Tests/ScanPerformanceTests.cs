@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using OpenCvSharp;
 using WinImageDupDelete.Core.Analysis;
 using WinImageDupDelete.Core.Configuration;
 using WinImageDupDelete.Infrastructure.Analysis;
@@ -20,6 +21,64 @@ public sealed class ScanPerformanceFactAttribute : FactAttribute
 
 public sealed class ScanPerformanceTests(ITestOutputHelper output)
 {
+    [ScanPerformanceFact]
+    public async Task SyntheticAdvancedSimilarity_ReportsDecodeCountsTimeAndMemory()
+    {
+        const int fileCount = 50;
+        var root = Path.Combine(Path.GetTempPath(), $"WinImageDupDelete-FeaturesPerformance-{Guid.NewGuid():N}");
+        var paths = new List<string>();
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var image = new Mat(160, 160, MatType.CV_8UC1, Scalar.White);
+            for (var index = 0; index < 12; index++)
+            {
+                Cv2.Line(image, new Point(5, 5 + index * 12), new Point(155, 8 + index * 12), Scalar.Black, 2);
+            }
+            var images = new List<AnalyzedSimilarImage>();
+            for (var index = 0; index < fileCount; index++)
+            {
+                var path = Path.Combine(root, $"{index:D3}.png");
+                paths.Add(path);
+                Assert.True(Cv2.ImWrite(path, image));
+                var info = new FileInfo(path);
+                images.Add(new AnalyzedSimilarImage(new DuplicateFile(path, info.Length, $"synthetic-hash-{index}"), 0)
+                {
+                    LastModifiedUtc = info.LastWriteTimeUtc
+                });
+            }
+            var group = new SimilarImageGroup(0, images.Select(item => new SimilarImageMatch(item.File, 100)).ToArray());
+            var decodes = 0;
+            Mat Load(string path)
+            {
+                decodes++;
+                return CpuAdvancedSimilarityAnalyzer.LoadSsimImage(path);
+            }
+            var analyzer = new CpuAdvancedSimilarityAnalyzer(Load);
+            var options = new CpuAdvancedSimilarityOptions(false, false);
+            var uncached = await SampleAsync(() => analyzer.AnalyzeAsync(images, [group], 80, options with { FeatureCacheBudgetBytes = 0 }));
+            var uncachedDecodes = decodes;
+            decodes = 0;
+            var cached = await SampleAsync(() => analyzer.AnalyzeAsync(images, [group], 80, options with { FeatureCacheBudgetBytes = 4 * 1024 * 1024 }));
+            Assert.Equal(fileCount * (fileCount - 1), uncachedDecodes);
+            Assert.Equal(fileCount, decodes);
+            Assert.Empty(uncached.Result.Issues);
+            Assert.Empty(cached.Result.Issues);
+            var first = Assert.Single(uncached.Result.Groups);
+            var second = Assert.Single(cached.Result.Groups);
+            Assert.Equal(first.Files, second.Files);
+            output.WriteLine($"advanced_files={fileCount} image=synthetic_png_160x160 identity=synthetic_unique_sha ssim=off orb=off order=uncached_then_cached os_cache=uncontrolled cache_bytes=4194304 uncached_decodes={uncachedDecodes} cached_decodes={decodes} uncached_ms={uncached.Elapsed.TotalMilliseconds:F0} cached_ms={cached.Elapsed.TotalMilliseconds:F0} uncached_peak_private_bytes={uncached.PeakPrivateBytes} cached_peak_private_bytes={cached.PeakPrivateBytes} uncached_peak_working_set_bytes={uncached.PeakWorkingSetBytes} cached_peak_working_set_bytes={cached.PeakWorkingSetBytes}");
+        }
+        finally
+        {
+            foreach (var path in paths)
+            {
+                File.Delete(path);
+            }
+            Directory.Delete(root);
+        }
+    }
+
     [ScanPerformanceFact]
     public async Task SyntheticDuplicateScan_ReportsTimeAndProcessMemoryForBudgetTiers()
     {

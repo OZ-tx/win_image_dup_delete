@@ -58,6 +58,7 @@ public sealed partial class MainPage : Page
     private IReadOnlyList<DuplicateGroup> _duplicateGroups = [];
     private IReadOnlyList<SimilarImageGroup> _similarGroups = [];
     private DuplicateSelectionState _selectionState = new([], []);
+    private bool _resultsPublished;
     private AutoSelectionPreference[] _autoSelectionPreferences = AutoSelectionPreferences.Default();
     private bool _invalidAutoSelectionPreferences;
 #if CACHE_UI_TEST
@@ -89,6 +90,8 @@ public sealed partial class MainPage : Page
     private object? _testMemoryOptions;
     private object? _testBackupOptions;
     private Func<MemorySnapshot>? _testMemorySnapshot;
+    private Func<IReadOnlyList<DuplicateGroup>, CancellationToken, Task>? _testBeforeSimilarityAnalysis;
+    private Action? _testAfterResultRender;
 #endif
 #if DEBUG
     private string? _lastDisplayedSimilarityStage;
@@ -175,12 +178,8 @@ public sealed partial class MainPage : Page
             _selectedFolder = folder.Path;
             SelectedFolderText.Text = _selectedFolder;
             UpdateStartScanButton();
-            _duplicateGroups = [];
-            _similarGroups = [];
-            _selectionState = new DuplicateSelectionState([], []);
-            ResetResultViews();
+            ClearScanResults();
             _issues.Clear();
-            RenderGroups();
             RenderIssues();
             ScanSummaryText.Text = string.Empty;
             UpdateMoveButtonState();
@@ -919,12 +918,8 @@ public sealed partial class MainPage : Page
 #endif
         CudaPerceptualHashComputer? cudaComputer = null;
         string? cudaUnavailableReason = null;
-        _duplicateGroups = [];
-        _similarGroups = [];
-        _selectionState = new DuplicateSelectionState([], []);
-        ResetResultViews();
+        ClearScanResults();
         _issues.Clear();
-        RenderGroups();
         RenderIssues();
         StatusInfoBar.IsOpen = false;
         ScanProgressBar.Visibility = Visibility.Visible;
@@ -946,7 +941,7 @@ public sealed partial class MainPage : Page
 #if DEBUG
             ScanDiagnostics.Record("完全一致スキャン完了", $"images={result.DiscoveredImageCount} groups={result.Groups.Count} issues={result.Issues.Count}");
 #endif
-            _duplicateGroups = result.Groups;
+            var duplicateGroups = result.Groups;
 
             SimilarImageScanResult? similarityResult = null;
             IPerceptualHashComputer? hashComputer = null;
@@ -978,6 +973,12 @@ public sealed partial class MainPage : Page
             if (hashComputer is not null)
             {
                 similarityBackendName = hashComputer.BackendName;
+#if CACHE_UI_TEST
+                if (_testBeforeSimilarityAnalysis is { } beforeSimilarity)
+                {
+                    await beforeSimilarity(result.Groups, _scanCancellation.Token);
+                }
+#endif
                 try
                 {
                     similarityResult = await ScanSimilarImagesWithCacheFallbackAsync(
@@ -1023,7 +1024,10 @@ public sealed partial class MainPage : Page
                     _similarityThresholdPercent,
                     new CpuAdvancedSimilarityOptions(
                         allowOptionalCpuAnalysis && _enableCpuOrbCropSearch,
-                        allowOptionalCpuAnalysis && _enableCpuSsimComparison),
+                        allowOptionalCpuAnalysis && _enableCpuSsimComparison)
+                    {
+                        FeatureCacheBudgetBytes = MemoryLimitPolicy.GetAdvancedFeatureCacheBudgetBytes(memoryLimit)
+                    },
                     _scanCancellation.Token,
                     similarityProgress);
 #if DEBUG
@@ -1033,14 +1037,34 @@ public sealed partial class MainPage : Page
                 _issues.AddRange(advancedResult.Issues);
             }
 
-            _similarGroups = similarityResult?.Groups ?? [];
-            _selectionState = new DuplicateSelectionState(_duplicateGroups, _similarGroups);
+            var similarGroups = similarityResult?.Groups ?? [];
+            var selectionState = new DuplicateSelectionState(duplicateGroups, similarGroups);
             _issues.AddRange(result.Issues);
             if (similarityResult is not null)
             {
                 _issues.AddRange(similarityResult.Issues);
             }
 
+            watchdog.CheckNow();
+            _scanCancellation.Token.ThrowIfCancellationRequested();
+            var similaritySummary = similarityResult is null
+                ? $"類似解析未実行（最低類似度100%、{(_useCudaWhenAvailable ? "CUDA利用不可" : "CUDA無効")}）"
+                : $"類似候補グループ {similarityResult.Groups.Count:N0} 件 / {similarityBackendName}";
+            ScanSummaryText.Text =
+                $"画像ファイル {result.DiscoveredImageCount:N0} 件、完全一致グループ {result.Groups.Count:N0} 件、" +
+                $"{similaritySummary}、エラー {_issues.Count:N0} 件。";
+            _duplicateGroups = duplicateGroups;
+            _similarGroups = similarGroups;
+            _selectionState = selectionState;
+#if DEBUG
+            ScanDiagnostics.Record("スキャン結果描画開始");
+#endif
+            RenderGroups();
+            RenderIssues();
+            UpdateMoveButtonState();
+#if CACHE_UI_TEST
+            _testAfterResultRender?.Invoke();
+#endif
             watchdog.CheckNow();
             _scanCancellation.Token.ThrowIfCancellationRequested();
             if (_analysisResultStore is not null && _issues.Count == 0)
@@ -1054,24 +1078,12 @@ public sealed partial class MainPage : Page
                     DisableAnalysisCache(exception);
                 }
             }
-
-            var similaritySummary = similarityResult is null
-                ? $"類似解析未実行（最低類似度100%、{(_useCudaWhenAvailable ? "CUDA利用不可" : "CUDA無効")}）"
-                : $"類似候補グループ {similarityResult.Groups.Count:N0} 件 / {similarityBackendName}";
-            ScanSummaryText.Text =
-                $"画像ファイル {result.DiscoveredImageCount:N0} 件、完全一致グループ {result.Groups.Count:N0} 件、" +
-                $"{similaritySummary}、エラー {_issues.Count:N0} 件。";
-#if DEBUG
-            ScanDiagnostics.Record("スキャン結果描画開始");
-#endif
-            RenderGroups();
-            RenderIssues();
-            UpdateMoveButtonState();
             watchdog.CheckNow();
             _scanCancellation.Token.ThrowIfCancellationRequested();
             await watchdog.DisposeAsync();
             watchdogDisposed = true;
             _scanCancellation.Token.ThrowIfCancellationRequested();
+            _resultsPublished = true;
 #if DEBUG
             ScanDiagnostics.Record("スキャン結果描画完了");
 #endif
@@ -1112,13 +1124,9 @@ public sealed partial class MainPage : Page
 #if DEBUG
             ScanDiagnostics.Record("スキャンキャンセル");
 #endif
+            ClearScanResults();
             if (watchdog.Failure is MemoryStop stop)
             {
-                _duplicateGroups = [];
-                _similarGroups = [];
-                _selectionState = new DuplicateSelectionState([], []);
-                ResetResultViews();
-                RenderGroups();
                 ScanSummaryText.Text = "メモリの状態によりスキャンを中止しました。";
                 ShowMemoryStop(stop, memoryLimit);
             }
@@ -1133,6 +1141,7 @@ public sealed partial class MainPage : Page
 #if DEBUG
             ScanDiagnostics.Record("スキャン失敗", $"exceptionType={exception.GetType().FullName}");
 #endif
+            ClearScanResults();
             ScanSummaryText.Text = "スキャンを完了できませんでした。";
             ShowStatus("スキャンに失敗しました", exception.Message, InfoBarSeverity.Error);
         }
@@ -1322,7 +1331,7 @@ public sealed partial class MainPage : Page
 
     private async void AutoSelectButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_isBusy || _invalidAutoSelectionPreferences || _memoryLimitBytes is null || _selectedFolder is null || (_duplicateGroups.Count == 0 && _similarGroups.Count == 0))
+        if (_isBusy || !_resultsPublished || _invalidAutoSelectionPreferences || _memoryLimitBytes is null || _selectedFolder is null || (_duplicateGroups.Count == 0 && _similarGroups.Count == 0))
         {
             ShowStatus("自動選択を開始できません", "自動選択設定、スキャン結果と処理状態を確認してください。", InfoBarSeverity.Warning);
             return;
@@ -1352,7 +1361,7 @@ public sealed partial class MainPage : Page
         {
             return;
         }
-        if (_isBusy || _invalidAutoSelectionPreferences || _selectedFolder is null)
+        if (_isBusy || !_resultsPublished || _invalidAutoSelectionPreferences || _selectedFolder is null)
         {
             ShowStatus("自動選択を開始できません", "現在の処理が完了してから再実行してください。", InfoBarSeverity.Warning);
             return;
@@ -1363,7 +1372,7 @@ public sealed partial class MainPage : Page
 
     private async Task RunAutomaticSelectionAsync(IReadOnlyList<AutoSelectionPreference> preferences)
     {
-        if (_isBusy || _selectedFolder is null || _memoryLimitBytes is null)
+        if (_isBusy || !_resultsPublished || _selectedFolder is null || _memoryLimitBytes is null)
         {
             throw new InvalidOperationException("自動選択を開始できる状態ではありません。");
         }
@@ -1502,6 +1511,11 @@ public sealed partial class MainPage : Page
             ShowStatus("処理中です", "現在の処理が完了してから整理してください。", InfoBarSeverity.Warning);
             return;
         }
+        if (!_resultsPublished)
+        {
+            ShowStatus("整理を開始できません", "完了したスキャン結果を確認してください。", InfoBarSeverity.Warning);
+            return;
+        }
         var selectedFiles = _selectionState.GetSelectedFiles();
         if (selectedFiles.Count == 0)
         {
@@ -1536,12 +1550,13 @@ public sealed partial class MainPage : Page
         {
             return;
         }
-        if (_isBusy)
+        if (_isBusy || !_resultsPublished)
         {
-            ShowStatus("処理中です", "現在の処理が完了してから整理してください。", InfoBarSeverity.Warning);
+            ShowStatus("整理を開始できません", "処理状態とスキャン結果を確認してください。", InfoBarSeverity.Warning);
             return;
         }
 
+        _resultsPublished = false;
         SetScanningState(true);
         var movedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var operationErrors = new List<ScanIssue>();
@@ -1597,6 +1612,11 @@ public sealed partial class MainPage : Page
         _issues.AddRange(operationErrors);
         RenderGroups();
         RenderIssues();
+        _resultsPublished = true;
+        foreach (var toggle in _fileSelections.ToArray())
+        {
+            toggle.IsEnabled = !_isBusy;
+        }
         UpdateMoveButtonState();
         ScanSummaryText.Text = $"整理成功 {movedPaths.Count:N0} 件、失敗 {operationErrors.Count:N0} 件。";
 
@@ -1669,7 +1689,7 @@ public sealed partial class MainPage : Page
 
     private static bool IsAnalysisCacheException(Exception exception)
     {
-        return exception is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException;
+        return exception is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException or AnalysisCacheDataException;
     }
 
     private async Task<Windows.Storage.StorageFolder?> PickFolderAsync()
@@ -1726,6 +1746,16 @@ public sealed partial class MainPage : Page
         ScanSummaryText.Text = progress.Total == 0
             ? $"{progress.Stage}..."
             : $"{progress.Stage}: {progress.Completed:N0} / {progress.Total:N0} 件";
+    }
+
+    private void ClearScanResults()
+    {
+        _resultsPublished = false;
+        _duplicateGroups = [];
+        _similarGroups = [];
+        _selectionState = new DuplicateSelectionState([], []);
+        ResetResultViews();
+        RenderGroups();
     }
 
     private void ResetResultViews()
@@ -2005,7 +2035,7 @@ public sealed partial class MainPage : Page
             BorderThickness = new Thickness(0),
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Stretch,
-            IsEnabled = !_isBusy
+            IsEnabled = !_isBusy && _resultsPublished
         };
         if (!suppressThumbnail)
         {
@@ -2090,8 +2120,23 @@ public sealed partial class MainPage : Page
         }
 
         var requested = toggle.IsChecked == true;
-        if (_selectionState.IsSelected(selectedFile.Path) == requested)
+        var current = _selectionState.IsSelected(selectedFile.Path);
+        if (current == requested)
         {
+            return;
+        }
+        if (_isBusy || !_resultsPublished)
+        {
+            _updatingSelection = true;
+            try
+            {
+                toggle.IsChecked = current;
+            }
+            finally
+            {
+                _updatingSelection = false;
+            }
+            ShowStatus("画像を選択できませんでした", "完了したスキャン結果を確認してください。", InfoBarSeverity.Warning);
             return;
         }
 
@@ -2145,7 +2190,7 @@ public sealed partial class MainPage : Page
         }
 
         var selectedFiles = _selectionState.GetSelectedFiles();
-        AutoSelectButton.IsEnabled = !_isBusy && !_invalidAutoSelectionPreferences && _memoryLimitBytes is not null && _scanCancellation is null && (_duplicateGroups.Count > 0 || _similarGroups.Count > 0);
+        AutoSelectButton.IsEnabled = !_isBusy && _resultsPublished && !_invalidAutoSelectionPreferences && _memoryLimitBytes is not null && _scanCancellation is null && (_duplicateGroups.Count > 0 || _similarGroups.Count > 0);
         MarkedFilesSummaryText.Text = selectedFiles.Count == 0
             ? "整理対象はありません。画像カードをクリックして対象をマークしてください。"
             : $"整理対象: {selectedFiles.Count:N0} 件（各グループに残すファイルがあることを確認してください）";
@@ -2159,7 +2204,7 @@ public sealed partial class MainPage : Page
         }
 #endif
         MoveSelectedButton.IsEnabled = _scanCancellation is null &&
-            !_isBusy && selectedFiles.Count > 0 && targetSelected;
+            !_isBusy && _resultsPublished && selectedFiles.Count > 0 && targetSelected;
     }
 
     private void RenderIssues()
@@ -2191,7 +2236,7 @@ public sealed partial class MainPage : Page
         OptionsButton.IsEnabled = !isScanning;
         foreach (var toggle in _fileSelections.ToArray())
         {
-            toggle.IsEnabled = !isScanning;
+            toggle.IsEnabled = !isScanning && _resultsPublished;
         }
 
         if (isScanning)

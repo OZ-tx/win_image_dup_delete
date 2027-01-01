@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Security;
 using OpenCvSharp;
 using WinImageDupDelete.Core.Analysis;
 
@@ -17,6 +18,17 @@ public sealed class CpuAdvancedSimilarityAnalyzer
     private const int SpatialGridSize = 4;
     private const int MinimumOccupiedSpatialCells = 4;
     private const double MinimumSpatialSpanRatio = 0.2;
+    private readonly Func<string, Mat> _loadNormalizedImage;
+
+    public CpuAdvancedSimilarityAnalyzer() : this(LoadSsimImage)
+    {
+    }
+
+    internal CpuAdvancedSimilarityAnalyzer(Func<string, Mat> loadNormalizedImage)
+    {
+        ArgumentNullException.ThrowIfNull(loadNormalizedImage);
+        _loadNormalizedImage = loadNormalizedImage;
+    }
 
     public Task<CpuAdvancedSimilarityResult> AnalyzeAsync(
         IReadOnlyList<AnalyzedSimilarImage> analyzedImages,
@@ -29,9 +41,10 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         ArgumentNullException.ThrowIfNull(analyzedImages);
         ArgumentNullException.ThrowIfNull(perceptualHashGroups);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.FeatureCacheBudgetBytes);
         SimilarityThresholdPolicy.GetMaximumHammingDistance(minimumSimilarityPercent);
         return Task.Run(
-            () => Analyze(analyzedImages, perceptualHashGroups, minimumSimilarityPercent, options, cancellationToken, progress),
+            () => Analyze(analyzedImages, perceptualHashGroups, minimumSimilarityPercent, options, _loadNormalizedImage, cancellationToken, progress),
             cancellationToken);
     }
 
@@ -40,23 +53,31 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         IReadOnlyList<SimilarImageGroup> perceptualHashGroups,
         int minimumSimilarityPercent,
         CpuAdvancedSimilarityOptions options,
+        Func<string, Mat> loadNormalizedImage,
         CancellationToken cancellationToken,
         IProgress<SimilarImageScanProgress>? progress)
     {
         var files = analyzedImages.Select(image => image.File).ToArray();
+        var imagesByPath = analyzedImages.ToDictionary(image => image.File.Path, StringComparer.OrdinalIgnoreCase);
         var hashesByPath = analyzedImages.ToDictionary(image => image.File.Path, image => image.PerceptualHash, StringComparer.OrdinalIgnoreCase);
         var issues = new Dictionary<string, ScanIssue>(StringComparer.OrdinalIgnoreCase);
         var confirmedGroups = new List<SimilarImageGroup>();
-        AddPerceptualHashMatches(
-            files,
-            hashesByPath,
-            perceptualHashGroups,
-            minimumSimilarityPercent,
-            options.EnableSsimComparison,
-            confirmedGroups,
-            issues,
-            cancellationToken,
-            progress);
+        var comparedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var featureCache = new PerceptualImageFeatureCache(options.FeatureCacheBudgetBytes, options.EnableSsimComparison, loadNormalizedImage))
+        {
+            AddPerceptualHashMatches(
+                imagesByPath,
+                hashesByPath,
+                perceptualHashGroups,
+                minimumSimilarityPercent,
+                options.EnableSsimComparison,
+                confirmedGroups,
+                issues,
+                featureCache,
+                comparedPaths,
+                cancellationToken,
+                progress);
+        }
 
         if (options.EnableOrbCropSearch)
         {
@@ -65,23 +86,47 @@ public sealed class CpuAdvancedSimilarityAnalyzer
 
         progress?.Report(new SimilarImageScanProgress(0, 0, "類似候補グループを統合中"));
         cancellationToken.ThrowIfCancellationRequested();
+        var changedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in comparedPaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var image = imagesByPath[path];
+            if (image.LastModifiedUtc is null)
+            {
+                continue;
+            }
+            try
+            {
+                PerceptualImageFeatureCache.ValidateSnapshot(image);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
+            {
+                changedPaths.Add(path);
+                AddIssue(issues, path, exception.Message);
+            }
+        }
+        if (changedPaths.Count > 0)
+        {
+            confirmedGroups.RemoveAll(group => group.Files.Any(match => changedPaths.Contains(match.File.Path)));
+        }
         return new CpuAdvancedSimilarityResult(
             SimilarImageGroupMerger.Merge(confirmedGroups.ToArray()),
             issues.Values.OrderBy(issue => issue.Path, StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
     private static void AddPerceptualHashMatches(
-        IReadOnlyList<DuplicateFile> files,
+        IReadOnlyDictionary<string, AnalyzedSimilarImage> imagesByPath,
         IReadOnlyDictionary<string, ulong> hashesByPath,
         IReadOnlyList<SimilarImageGroup> groups,
         int minimumSimilarityPercent,
         bool enableSsimComparison,
         ICollection<SimilarImageGroup> matches,
         IDictionary<string, ScanIssue> issues,
+        PerceptualImageFeatureCache featureCache,
+        ISet<string> comparedPaths,
         CancellationToken cancellationToken,
         IProgress<SimilarImageScanProgress>? progress)
     {
-        var filesByPath = files.ToDictionary(file => file.Path, StringComparer.OrdinalIgnoreCase);
         var comparedPairs = new HashSet<(string First, string Second)>(FilePairComparer.Instance);
         var totalPairs = groups.Sum(group => (long)group.Files.Count * (group.Files.Count - 1) / 2);
         var completedPairs = 0L;
@@ -108,16 +153,20 @@ public sealed class CpuAdvancedSimilarityAnalyzer
                     var firstPath = firstMatch.File.Path;
                     var secondPath = secondMatch.File.Path;
                     if (!comparedPairs.Add((firstPath, secondPath)) ||
-                        !filesByPath.TryGetValue(firstPath, out var firstFile) ||
-                        !filesByPath.TryGetValue(secondPath, out var secondFile) ||
-                        string.Equals(firstFile.Sha256, secondFile.Sha256, StringComparison.OrdinalIgnoreCase))
+                        !imagesByPath.TryGetValue(firstPath, out var firstImage) ||
+                        !imagesByPath.TryGetValue(secondPath, out var secondImage) ||
+                        string.Equals(firstImage.File.Sha256, secondImage.File.Sha256, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
 
+                    comparedPaths.Add(firstPath);
+                    comparedPaths.Add(secondPath);
                     try
                     {
-                        var edgeSimilarityPercent = CalculateEdgeStructureSimilarityPercent(firstPath, secondPath);
+                        using var firstFeature = featureCache.Acquire(firstImage, cancellationToken);
+                        using var secondFeature = featureCache.Acquire(secondImage, cancellationToken);
+                        var edgeSimilarityPercent = CalculateEdgeStructureSimilarityPercent(firstFeature, secondFeature);
                         if (edgeSimilarityPercent is null || edgeSimilarityPercent < MinimumEdgeStructureSimilarityPercent)
                         {
                             continue;
@@ -125,9 +174,16 @@ public sealed class CpuAdvancedSimilarityAnalyzer
 
                         var similarityPercent = SimilarityThresholdPolicy.GetSimilarityPercent(
                             PerceptualHash.GetHammingDistance(hashesByPath[firstPath], hashesByPath[secondPath]));
+                        if (similarityPercent < minimumSimilarityPercent)
+                        {
+                            continue;
+                        }
+
                         if (enableSsimComparison)
                         {
-                            var ssimPercent = CalculateSsimPercent(firstPath, secondPath);
+                            var firstGray = firstFeature.Grayscale ?? throw new InvalidOperationException("SSIM用画像がありません。");
+                            var secondGray = secondFeature.Grayscale ?? throw new InvalidOperationException("SSIM用画像がありません。");
+                            var ssimPercent = CalculateSsimPercent(firstGray, secondGray);
                             if (ssimPercent < minimumSimilarityPercent)
                             {
                                 continue;
@@ -543,40 +599,25 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         return occupiedCells >= MinimumOccupiedSpatialCells;
     }
 
-    private static int? CalculateEdgeStructureSimilarityPercent(string firstPath, string secondPath)
+    internal static int? CalculateEdgeStructureSimilarityPercent(PerceptualImageFeatureCache.Lease first, PerceptualImageFeatureCache.Lease second)
     {
-        using var first = LoadSsimImage(firstPath);
-        using var second = LoadSsimImage(secondPath);
-        using var firstEdges = new Mat();
-        using var secondEdges = new Mat();
-        Cv2.Canny(first, firstEdges, 60, 160);
-        Cv2.Canny(second, secondEdges, 60, 160);
-
-        using var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));
-        using var firstDilated = new Mat();
-        using var secondDilated = new Mat();
-        Cv2.Dilate(firstEdges, firstDilated, kernel);
-        Cv2.Dilate(secondEdges, secondDilated, kernel);
-
-        var firstEdgeCount = Cv2.CountNonZero(firstEdges);
-        var secondEdgeCount = Cv2.CountNonZero(secondEdges);
+        var firstEdgeCount = first.EdgeCount;
+        var secondEdgeCount = second.EdgeCount;
         if (firstEdgeCount < 12 || secondEdgeCount < 12)
         {
             return null;
         }
 
         using var intersection = new Mat();
-        Cv2.BitwiseAnd(firstDilated, secondDilated, intersection);
+        Cv2.BitwiseAnd(first.DilatedEdges, second.DilatedEdges, intersection);
         var intersectionCount = Cv2.CountNonZero(intersection);
         return (int)Math.Round(
-            Math.Clamp(2d * intersectionCount / (firstEdgeCount + secondEdgeCount), 0, 1) * 100,
+            Math.Clamp(2d * intersectionCount / (first.DilatedEdgeCount + second.DilatedEdgeCount), 0, 1) * 100,
             MidpointRounding.AwayFromZero);
     }
 
-    private static int CalculateSsimPercent(string firstPath, string secondPath)
+    private static int CalculateSsimPercent(Mat first, Mat second)
     {
-        using var first = LoadSsimImage(firstPath);
-        using var second = LoadSsimImage(secondPath);
         using var firstFloat = new Mat();
         using var secondFloat = new Mat();
         first.ConvertTo(firstFloat, MatType.CV_32FC1, 1d / 255);
@@ -650,7 +691,7 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         return resized;
     }
 
-    private static Mat LoadSsimImage(string path)
+    internal static Mat LoadSsimImage(string path)
     {
         using var source = Cv2.ImRead(path, ImreadModes.Grayscale);
         if (source.Empty())
@@ -659,8 +700,20 @@ public sealed class CpuAdvancedSimilarityAnalyzer
         }
 
         var resized = new Mat();
-        Cv2.Resize(source, resized, new Size(160, 160), interpolation: InterpolationFlags.Area);
-        return resized;
+        var completed = false;
+        try
+        {
+            Cv2.Resize(source, resized, new Size(160, 160), interpolation: InterpolationFlags.Area);
+            completed = true;
+            return resized;
+        }
+        finally
+        {
+            if (!completed)
+            {
+                resized.Dispose();
+            }
+        }
     }
 
     private static SimilarImageGroup CreatePairGroup(DuplicateFile first, DuplicateFile second, ulong perceptualHash, int similarityPercent)
@@ -677,7 +730,7 @@ public sealed class CpuAdvancedSimilarityAnalyzer
 
     private static bool IsImageProcessingException(Exception exception)
     {
-        return exception is OpenCVException or IOException or UnauthorizedAccessException or
+        return exception is OpenCVException or IOException or UnauthorizedAccessException or SecurityException or
             DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
     }
 

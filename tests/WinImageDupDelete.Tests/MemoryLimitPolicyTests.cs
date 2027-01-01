@@ -4,6 +4,22 @@ namespace WinImageDupDelete.Tests;
 
 public sealed class MemoryLimitPolicyTests
 {
+    [Theory]
+    [InlineData(1L, 0L)]
+    [InlineData(1024L, 32L)]
+    [InlineData(2147483648L, 67108864L)]
+    [InlineData(long.MaxValue, 67108864L)]
+    public void GetAdvancedFeatureCacheBudgetBytes_UsesFractionWithCeiling(long limit, long expected)
+    {
+        Assert.Equal(expected, MemoryLimitPolicy.GetAdvancedFeatureCacheBudgetBytes(limit));
+    }
+
+    [Fact]
+    public void GetAdvancedFeatureCacheBudgetBytes_RejectsInvalidLimit()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => MemoryLimitPolicy.GetAdvancedFeatureCacheBudgetBytes(0));
+    }
+
     [Fact]
     public void GetAutomaticLimitBytes_UsesTenPercentByDefault()
     {

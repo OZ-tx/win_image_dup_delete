@@ -41,7 +41,7 @@ tests/
 
 ### 前提
 
-WindowsとVisual StudioのWinUI/MSIX開発環境、`global.json`で指定された.NET 11.0.101 SDK（`latestFeature`ロールフォワード）、.NET 10ランタイムが必要。アプリは.NET 11、Core・Infrastructure・テストは.NET 10を対象とする。テストプロジェクトはxUnit 2.9.3とVisual Studio用アダプター3.1.4を使う。GPUテストには対応するCUDA GPU・ドライバーが別途必要。
+WindowsとVisual StudioのWinUI/MSIX開発環境、および`global.json`で指定された.NET 11.0.101 SDK（`latestFeature`ロールフォワード）が必要。アプリ、Core、Infrastructure、テストはすべて.NET 11を対象とする。テストプロジェクトはxUnit 2.9.3とVisual Studio用アダプター3.1.4を使う。GPUテストには対応するCUDA GPU・ドライバーが別途必要。
 
 Visual Studioではソリューションをビルドし、**テスト > テスト エクスプローラー**から対象を選択して実行・デバッグできる。Theoryの各入力は個別ケースとして表示される。通常はUI・性能テストが明示的にスキップされる。これらをテスト エクスプローラーで有効化するには、環境変数が**テスト検出時と実行時**の両方に伝わるよう設定し、再検出する必要がある。このリポジトリには専用の`.runsettings`を用意していない。確実な明示実行には、以下のVisual Studioターミナル等のPowerShellコマンドを使う。
 
@@ -64,7 +64,7 @@ dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filte
 Remove-Item Env:\WIN_IMAGE_DUP_RUN_UI_TESTS
 ```
 
-実行に失敗しても環境変数を解除し、エラーに記載されたプロセスと一時ファイルを確認する。テストはサムネイルを無効にした診断モードで実行し、ファイル整理ボタンの無効化を確認するため、実際のごみ箱操作・移動・通常プレビューは実行しない。
+実行に失敗しても環境変数を解除し、エラーに記載されたプロセスと一時ファイルを確認する。テストの一部はサムネイルを無効にした診断モードで整理ボタンの無効化を確認し、後半は通常プレビューを有効にして専用一時ディレクトリ内でファイル移動を行う。ごみ箱操作は実行しない。
 
 ### 合成データによる性能・メモリ測定
 
@@ -74,13 +74,15 @@ dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filte
 Remove-Item Env:\WIN_IMAGE_DUP_RUN_PERF_TESTS
 ```
 
-一時領域に8KiB×5,000件を作るため、約39MiB以上の空きとファイル作成時間が必要。完全一致の低／高予算処理、SQLiteを使うCPU pHash解析の初回／再実行を順に測定し、結果の整合性と再実行時のデコード省略を確認する。20ms間隔の値は**テストプロセス全体のサンプルピーク**であり、WinUIアプリや厳密なメモリ上限の証明ではない。RGBA入力は合成し、実画像のWindowsデコード、OpenCV詳細解析、CUDAは測定しない。OSのファイルキャッシュや他プロセスを制御せず、実行順も固定のため、数値をそのまま公平な速度比較や性能保証に使わない。
+完全一致・pHashの測定は一時領域に8KiB×5,000件を作るため、約39MiB以上の空きとファイル作成時間が必要。完全一致の低／高予算処理、SQLiteを使うCPU pHash解析の初回／再実行を順に測定し、結果の整合性と再実行時のデコード省略を確認する。pHashのRGBA入力は合成する。
+
+詳細比較の別測定は160×160の合成PNG 50件を使い、SSIM・ORB無効でキャッシュなし、4MiBの順にOpenCVデコード・エッジ比較を測る。候補グループと異なるSHA値は人工的に与え、実データのSHAや候補分布は再現しない。結果とデコード回数を比較する。今回の環境では2,450回・1,462msに対し50回・39ms、専有コミット量のサンプルピークはそれぞれ124,129,280・125,165,568バイトだった。20ms間隔の値はいずれも**テストプロセス全体のサンプルピーク**であり、WinUIアプリや厳密なメモリ上限の証明ではない。OSのファイルキャッシュや他プロセスを制御せず実行順も固定のため、数値を公平な速度比較や性能保証に使わない。CUDA、実画像のWindowsデコードやORBは測定しない。
 
 ### CUDA実機テストとCI
 
 CUDAテストは`Category=RequiresCuda`として分類される。対応環境で`dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "Category=RequiresCuda"`を実行する。GPU未使用の結果だけではCUDA経路の正しさを保証できない。CUDAを初期化できない場合、テストは`SkipException.ForSkip`で実行時スキップを試みるが、xUnit・アダプター間の互換性によっては期待どおりに表示されない場合があるため、結果を確認する。
 
-`.github\workflows\ci.yml`は`main`向けPRでWindowsのReleaseビルド、書式、CUDA実機テストを除外したテスト、Cobertura収集を実行する設定で、UI・性能テストは通常オプトインされない。CodeQLと依存関係レビューは別ジョブ。**現状のworkflowは.NET 10 SDKをセットアップする一方、`global.json`は.NET 11 SDKを要求しており、不一致の修正・Actionsでの再確認が必要。** 設定があることと、CIで成功したことは区別する。
+`.github\workflows\ci.yml`は`main`向けPRでWindowsのReleaseビルド、書式、CUDA実機テストを除外したテスト、Cobertura収集を実行する設定で、UI・性能テストは通常オプトインされない。CodeQLと依存関係レビューは別ジョブ。CI・CodeQLは`global.json`に基づいて.NET SDKをセットアップする。設定があることと、変更後のActionsで成功したことは区別する。
 
 ## 4. テスト別の目的と確認内容
 
@@ -148,8 +150,26 @@ CUDAテストは`Category=RequiresCuda`として分類される。対応環境�
 |---|---|
 | `AnalyzeAsync_SsimEnabled_ConfirmsNearIdenticalPerceptualCandidates` | 合成グレースケール画像のほぼ同一候補をSSIM有効時に確定する。 |
 | `AnalyzeAsync_PHashCandidateWithDifferentBlackAndWhiteEdgeStructure_IsRejected` | SSIM・ORB無効時、異なる位置の円を持つ白黒画像の組は結果グループが空でエラーもない。除外理由そのものはアサートしない。 |
+| `EdgeStructureSimilarity_UsesDilatedMaskCounts` / `EdgeStructureSimilarity_HandlesUnequalCountsAndMidpointRounding` | 膨張マスクのDice係数、34・35の境界、不均等な画素数と端数の丸めを検証する。 |
+| `EdgeStructureSimilarity_RejectsInsufficientOriginalEdges` | 膨張前のエッジ数が片方でも12未満の場合に比較不能とする。 |
+| `AnalyzeAsync_ShiftedEdge_UsesNormalizedOverlap` | 縦エッジの位置ずれで0・33・67・100を検証し、キャッシュ有無それぞれで35の判定境界を跨ぐ結果を確認する。 |
+| `AnalyzeAsync_ConnectedCandidates_RejectsBelowThresholdPairWhenQualifyingEdgesFail` | A–BとB–CがpHashしきい値を満たす連結候補で、エッジが一致するA–CはpHashしきい値未満のため除外される。SSIM有効・無効を確認する。 |
+| `AnalyzeAsync_PairExactlyAtPHashThreshold_IsAccepted` | pHash類似度がしきい値ちょうどのペアは除外されない。SSIM有効・無効を確認する。 |
 | `AnalyzeAsync_OrbCropSearchEnabled_FindsGeometricallyMatchedCrop` | 合成画像とそのクロップをORB経路で候補化し、該当進捗を報告する。変換全般や誤検出率の保証ではない。 |
 | `ComputeHashes_MatchesCpuBackendOnCudaDevice` | `Category=RequiresCuda`付きの`[Fact]`。CUDA利用時、8種類の勾配・乱数・色パターンについてCPUとGPUのハッシュ配列が一致する。利用不可時は実行時スキップを試みる。 |
+
+#### `PerceptualImageFeatureCacheTests`
+
+| テスト | 目的・確認内容 |
+|---|---|
+| `AnalyzeAsync_CachePreservesResultsAndLoadsEachImageOncePerScan` | SSIMの有無それぞれでキャッシュなしと結果・スコアを比較し、十分な容量では8画像を1回ずつ読み込み、次スキャンでは再読込する。 |
+| `AnalyzeAsync_MixedCandidatesPreserveMatchesAndScores` | 類似画像とエッジを持たない画像を混ぜ、キャッシュの有無で採否とスコアが一致することを確認する。 |
+| `Cache_EvictsOnlyUnpinnedEntriesAndReleasesTransientFeatures` | 容量内の保持、使用中の固定、一時領域の解放、LRU追い出しと破棄時の解放を確認する。 |
+| `Cache_RecentlyUsedEntrySurvivesEviction` | 最近使った特徴を残し、最も長く使っていない特徴を追い出す。 |
+| `Cache_CancellationDuringLoadDisposesImageAndRetainsNothing` | 読み込み中のキャンセル時に画像を破棄し、キャッシュに残さない。 |
+| `Cache_FileChangedDuringLoadRaisesErrorAndDisposesImage` | 読み込み中の更新日時変更を検出し、画像を破棄する。 |
+| `AnalyzeAsync_FileChangedAfterCachingExcludesAffectedPairs` | キャッシュ後の変更を通知し、その画像を含む候補を除外する。 |
+| `AnalyzeAsync_LoadFailureReportsBothPathsAndIsNotCached` | 読み込み失敗を両パスに報告し、次スキャンで再試行する。 |
 
 ### 手動選択・自動選択
 
@@ -213,7 +233,9 @@ CUDAテストは`Category=RequiresCuda`として分類される。対応環境�
 | テスト | 目的・確認内容 |
 |---|---|
 | `InitializeAndUpsert_PersistAnAnalysisRecord` | 一時DBの初期化、レコード保存・読戻し、存在しないパスを確認する。 |
+| `Initialize_CreatesNoCaseIndexAndPreservesExistingRows` | 新規・v1・既存v2 DBの初期化と再初期化、大文字小文字違いの既存行の保持、単件／一括検索とNOCASEインデックスの検索計画を確認する。 |
 | `UpsertRangeAndFindByPaths_RoundTripUnsignedPerceptualHash` | `ulong.MaxValue`のpHashを一括保存・取得できる。 |
+| `FindByPathAndFindByPaths_InvalidPerceptualHashReportsCacheDataError` | 不正文字・範囲外のpHashを単件／一括読み取りした場合、対象パスを含むキャッシュ固有の例外を報告する。 |
 | `RemoveMissingUnderRoot_DeletesOnlyAbsentEntriesInsideSelectedRoot` | 指定ルート内の不在記録だけ削除し、存在記録とルート外を保持する。 |
 | `RemoveMissingUnderRoot_CancellationKeepsExistingRecords` | 整理対象パスの列挙中にキャンセルした場合、既存記録を保持する。 |
 | `DeleteAll_RemovesCachedRecords` | キャッシュ全消去の件数と取得結果を確認する。 |
@@ -272,6 +294,15 @@ CUDAテストは`Category=RequiresCuda`として分類される。対応環境�
 | `FailedLoad_CleansUpAndCannotRestart` | 失敗を伝播し、同じロードを再開始しない。 |
 | `ApplicationIcon_IsWhitespaceFreeAndPointsToExistingIcon` | プロジェクトのアイコン値に余分な改行がなく、ICOファイルが存在し、基本ヘッダーに画像があることを確認する。EXEの全表示環境までは確認しない。 |
 
+#### `TargetFrameworkConfigurationTests`
+
+| テスト | 目的・確認内容 |
+|---|---|
+| `ProjectTargetsNetEleven` | アプリ、Core、Infrastructure、テストのプロジェクトファイルが.NET 11を対象とする。 |
+| `GlobalJsonPinsNetElevenSdk` | `global.json`で指定したSDKのメジャーバージョンが11である。 |
+| `DotnetWorkflowsInstallSdkFromGlobalJson` | CI・CodeQL・発行のSDKセットアップが`global.json`を参照する。 |
+| `PublishWorkflowUsesTheAppsNetElevenTarget` | 発行workflowにアプリの.NET 11ターゲットが指定されている。 |
+
 ### テスト環境・UI・性能
 
 #### `CacheUiTestGuardTests`
@@ -285,9 +316,9 @@ CUDAテストは`Category=RequiresCuda`として分類される。対応環境�
 
 | テスト | 目的・確認内容 |
 |---|---|
-| `ChangedContentWithSameSizeAndTimestamp_RebuildsCache` | テスト専用アプリを起動し、ウィンドウ縮小時のオプション内スクロール、通常幅・狭幅での入力欄とスクロールバーの非重複、キャッシュ消去の確認・取消・成功・失敗通知、未保存設定とバックアップ保存先内のテスト用ファイルの保持、メモリ設定の境界・保存・取消、搭載量不明時の手動入力、自動選択の優先順位設定、サイズ・日時不変の内容変更後の実DB更新とpHash再生成、結果カードと選択の同期、欠落／破損画像時の保護、メモリ超過時の中止を一連で確認する。消去失敗はテスト用ストアで注入する。実バックアップDBの保持は`SqliteAnalysisBackupServiceTests`で確認する。 |
+| `ChangedContentWithSameSizeAndTimestamp_RebuildsCache` | テスト専用アプリを起動し、ウィンドウ縮小時のオプション内スクロール、入力欄とスクロールバーの非重複、キャッシュ消去・メモリ設定・自動選択設定、実DB更新とpHash再生成を確認する。不正なpHashをDBに設定し、完全一致と類似の両スキャンが警告後にキャッシュなしで再試行し、不正な記録を保持することも検証する。完全一致後の類似解析時および結果描画直後のキャンセル・例外で、未確定の結果を破棄し、選択・整理を拒否して古いキャッシュ記録を保持することを確認する。正常完了後は結果を選択でき、一時ディレクトリ内への移動後も残存グループを再選択できる。消去・解析の失敗やメモリ超過はテスト用に注入する。実バックアップDBの保持は`SqliteAnalysisBackupServiceTests`で確認する。 |
 
-実際のWinUIコントロールとWindows画像デコーダーを使う一方、スキャン等は内部ハンドラーを直接呼び、設定・メモリ値も一部注入する。少数の合成BMPと診断モードを使い、外部ツールによる完全なユーザー操作、通常のサムネイル表示、大規模画像、ごみ箱・フォルダー移動の実行は確認しない。
+実際のWinUIコントロールとWindows画像デコーダーを使う一方、スキャン等は内部ハンドラーを直接呼び、設定・メモリ値や中断・失敗も一部注入する。少数の合成BMPを使い、外部ツールによる完全なユーザー操作、大規模画像、ごみ箱操作は確認しない。
 
 #### `ScanPerformanceTests`
 

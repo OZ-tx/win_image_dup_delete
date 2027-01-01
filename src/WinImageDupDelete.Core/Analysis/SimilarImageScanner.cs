@@ -79,7 +79,7 @@ public sealed class SimilarImageScanner
             foreach (var image in successful)
             {
                 var perceptualHash = image.CachedPerceptualHash ?? hashesByPath[image.File.Path];
-                files.Add(new AnalyzedSimilarImage(image.File, perceptualHash));
+                files.Add(new AnalyzedSimilarImage(image.File, perceptualHash) { LastModifiedUtc = image.LastModifiedUtc });
                 if (image.Pixels is not null)
                 {
                     updatedCacheRecords.Add(new AnalyzedFileRecord(

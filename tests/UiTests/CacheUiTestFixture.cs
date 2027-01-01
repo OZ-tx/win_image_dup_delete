@@ -1,6 +1,7 @@
 #if CACHE_UI_TEST
 using System.Diagnostics;
 using System.Globalization;
+using Microsoft.Data.Sqlite;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -313,6 +314,62 @@ public sealed partial class MainPage
                 }
 
                 var oldRecord = store.FindByPath(second)!;
+                if (IsAnalysisCacheException(new FormatException()) || IsAnalysisCacheException(new OverflowException()) ||
+                    IsAnalysisCacheException(new OperationCanceledException()))
+                {
+                    throw new InvalidOperationException("Unrelated parsing failures or cancellation were classified as cache errors.");
+                }
+                var limits = MemoryLimitPolicy.CreateScanLimits(_memoryLimitBytes!.Value, Environment.ProcessorCount);
+                foreach (var invalidHash in new[] { "not-hex", "10000000000000000" })
+                {
+                    using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = store.DatabasePath, Pooling = false }.ToString()))
+                    {
+                        connection.Open();
+                        using var command = connection.CreateCommand();
+                        command.CommandText = "UPDATE AnalyzedFiles SET PerceptualHash = $hash WHERE Path = $path;";
+                        command.Parameters.AddWithValue("$hash", invalidHash);
+                        command.Parameters.AddWithValue("$path", second);
+                        if (command.ExecuteNonQuery() != 1)
+                        {
+                            throw new InvalidOperationException("The invalid cache fixture was not written.");
+                        }
+                    }
+
+                    _analysisResultStore = store;
+                    var exactFallback = await ScanDuplicatesWithCacheFallbackAsync(
+                        _selectedFolder, new Progress<DuplicateScanProgress>(), CancellationToken.None, limits);
+                    if (_analysisResultStore is not null || !StatusInfoBar.IsOpen || StatusInfoBar.Severity != InfoBarSeverity.Warning ||
+                        !StatusInfoBar.Message.Contains(second, StringComparison.OrdinalIgnoreCase) ||
+                        exactFallback.DiscoveredImageCount != 2 || exactFallback.HashedFileCount != 2 || exactFallback.Issues.Count != 0)
+                    {
+                        throw new InvalidOperationException("Malformed cache data did not trigger the exact scan fallback.");
+                    }
+
+                    _analysisResultStore = store;
+                    var similarFallback = await ScanSimilarImagesWithCacheFallbackAsync(
+                        [first, second], new Progress<SimilarImageScanProgress>(), CancellationToken.None, new CpuPerceptualHashComputer(), limits);
+                    if (_analysisResultStore is not null || !StatusInfoBar.IsOpen || StatusInfoBar.Severity != InfoBarSeverity.Warning ||
+                        !StatusInfoBar.Message.Contains(second, StringComparison.OrdinalIgnoreCase) ||
+                        similarFallback.SuccessfulFileCount != 2 || similarFallback.Issues.Count != 0)
+                    {
+                        throw new InvalidOperationException("Malformed cache data did not trigger the similarity scan fallback.");
+                    }
+
+                    using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = store.DatabasePath, Pooling = false }.ToString()))
+                    {
+                        connection.Open();
+                        using var command = connection.CreateCommand();
+                        command.CommandText = "SELECT PerceptualHash FROM AnalyzedFiles WHERE Path = $path;";
+                        command.Parameters.AddWithValue("$path", second);
+                        if (!string.Equals(command.ExecuteScalar() as string, invalidHash, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException("The fallback unexpectedly changed the invalid cache record.");
+                        }
+                    }
+                    store.Upsert(oldRecord);
+                }
+                _analysisResultStore = store;
+                _analysisCacheWarning = null;
                 File.Copy(template, second, true);
                 File.SetLastWriteTimeUtc(second, originalTime);
                 if (new FileInfo(second).Length != originalLength || File.GetLastWriteTimeUtc(second) != originalTime)
@@ -419,7 +476,8 @@ public sealed partial class MainPage
                 }
                 StartScanButton_Click(this, null!);
                 await WaitForCacheUiTestAsync(() => _scanCancellation is null && StatusInfoBar.Title.Contains("メモリ", StringComparison.Ordinal), "pre-scan memory stop");
-                if (!_selectionState.IsSelected(file.Path) || _duplicateGroups.Count != 1 || !File.Exists(first) || !File.Exists(second))
+                if (!_resultsPublished || !_selectionState.IsSelected(file.Path) || _duplicateGroups.Count != 1 ||
+                    !AutoSelectButton.IsEnabled || !File.Exists(first) || !File.Exists(second))
                 {
                     throw new InvalidOperationException("Pre-scan memory rejection did not preserve existing results and files.");
                 }
@@ -436,7 +494,109 @@ public sealed partial class MainPage
                     throw new InvalidOperationException("In-scan memory stop did not discard partial results and preserve files and cache.");
                 }
 
-                report = "PASS: options scrolling, cache confirmation, memory settings and safe stops, cache refresh, and automatic selection.";
+                _testMemorySnapshot = () => new MemorySnapshot(128 * Mebibyte, 8L * 1024 * Mebibyte);
+                _suppressThumbnailsSetting = false;
+                _similarityThresholdPercent = 84;
+                var staleCachePath = Path.Combine(_selectedFolder, "stale-cache.jpg");
+                store.Upsert(new AnalyzedFileRecord(staleCachePath, 1, now, "test", 1, now));
+                var similarityStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _testBeforeSimilarityAnalysis = async (groups, token) =>
+                {
+                    if (groups.Count != 1)
+                    {
+                        throw new InvalidOperationException("The exact scan did not produce the expected group before similarity analysis.");
+                    }
+                    similarityStarted.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                };
+                StartScanButton_Click(this, null!);
+                await similarityStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                if (_resultsPublished || _duplicateGroups.Count != 0 || AutoSelectButton.IsEnabled || MoveSelectedButton.IsEnabled)
+                {
+                    throw new InvalidOperationException("Exact scan results became available before similarity analysis completed.");
+                }
+                CancelScanButton_Click(this, null!);
+                await WaitForCacheUiTestAsync(() => _scanCancellation is null && ScanSummaryText.Text == "スキャンをキャンセルしました。", "cancel during similarity analysis");
+                AssertNoScanResults("similarity cancellation", staleCachePath);
+
+                _testBeforeSimilarityAnalysis = (groups, _) => groups.Count == 1
+                    ? Task.FromException(new NotSupportedException("Simulated similarity failure"))
+                    : Task.FromException(new InvalidOperationException("The exact scan did not complete."));
+                StartScanButton_Click(this, null!);
+                await WaitForCacheUiTestAsync(() => _scanCancellation is null && ScanSummaryText.Text == "スキャンを完了できませんでした。", "similarity failure");
+                AssertNoScanResults("similarity failure", staleCachePath);
+                if (!StatusInfoBar.Message.Contains("Simulated similarity failure", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("The similarity failure was not reported.");
+                }
+
+                _testBeforeSimilarityAnalysis = null;
+                _testAfterResultRender = () => _scanCancellation!.Cancel();
+                StartScanButton_Click(this, null!);
+                await WaitForCacheUiTestAsync(() => _scanCancellation is null && ScanSummaryText.Text == "スキャンをキャンセルしました。", "cancel after rendering");
+                AssertNoScanResults("cancellation after rendering", staleCachePath);
+
+                _testAfterResultRender = () => throw new InvalidOperationException("Simulated rendering failure");
+                StartScanButton_Click(this, null!);
+                await WaitForCacheUiTestAsync(() => _scanCancellation is null && ScanSummaryText.Text == "スキャンを完了できませんでした。", "failure after rendering");
+                AssertNoScanResults("failure after rendering", staleCachePath);
+
+                _testAfterResultRender = null;
+                var third = Path.Combine(_selectedFolder, "third.bmp");
+                File.Copy(first, third);
+                StartScanButton_Click(this, null!);
+                await WaitForCacheUiTestAsync(() => _scanCancellation is null && _resultsPublished && _duplicateGroups.Count == 1 &&
+                    _duplicateGroups[0].Files.Count == 3 && AutoSelectButton.IsEnabled, "successful result publication");
+                if (store.FindByPath(staleCachePath) is not null)
+                {
+                    throw new InvalidOperationException("A successful scan did not remove the stale cache record.");
+                }
+                DuplicateResultsScroll.StartBringIntoView();
+                await WaitForCacheUiTestAsync(() => FindCacheUiTestCard() is { IsEnabled: true }, "published result card");
+                var publishedCard = FindCacheUiTestCard()!;
+                publishedCard.IsChecked = true;
+                if (_selectionState.GetSelectedFiles().Count != 1 || !MoveSelectedButton.IsEnabled || !File.Exists(first) || !File.Exists(second) || !File.Exists(third))
+                {
+                    throw new InvalidOperationException("Successful scan results could not be selected safely.");
+                }
+
+                _resultsPublished = false;
+                SetScanningState(false);
+                AutoSelectButton_Click(this, null!);
+                MoveSelectedButton_Click(this, null!);
+                publishedCard.IsChecked = false;
+                if (AutoSelectButton.IsEnabled || MoveSelectedButton.IsEnabled || publishedCard.IsEnabled || publishedCard.IsChecked != true ||
+                    _selectionState.GetSelectedFiles().Count != 1 || FindDialog("削除候補の自動選択") is not null || FindDialog("ファイルを整理しますか？") is not null)
+                {
+                    throw new InvalidOperationException("Unpublished results were accepted by a selection or organization entry point.");
+                }
+                _resultsPublished = true;
+                SetScanningState(false);
+                OperationModeComboBox.SelectedIndex = 1;
+                _destinationFolder = root;
+                UpdateMoveButtonState();
+                var selectedPath = _selectionState.GetSelectedFiles().Single().Path;
+                var destinationPath = Path.Combine(root, Path.GetFileName(selectedPath));
+                MoveSelectedButton_Click(this, null!);
+                await WaitForCacheUiTestAsync(() => HasDialogButton("ファイルを整理しますか？", "実行"), "confirm isolated folder move");
+                InvokeDialogButton(FindDialog("ファイルを整理しますか？")!, "実行");
+                await WaitForCacheUiTestAsync(() => !_isBusy && _resultsPublished && File.Exists(destinationPath) &&
+                    _duplicateGroups.Count == 1 && _duplicateGroups[0].Files.Count == 2, "republish remaining results after folder move");
+                if (File.Exists(selectedPath) || _selectionState.GetSelectedFiles().Count != 0 || !AutoSelectButton.IsEnabled)
+                {
+                    throw new InvalidOperationException("The remaining group was not safely republished after organization.");
+                }
+                DuplicateResultsScroll.StartBringIntoView();
+                await WaitForCacheUiTestAsync(() => FindCacheUiTestCard() is { IsEnabled: true, Tag: DuplicateFile item } &&
+                    _duplicateGroups[0].Files.Any(candidate => string.Equals(candidate.Path, item.Path, StringComparison.OrdinalIgnoreCase)), "remaining result card");
+                var remainingCard = FindCacheUiTestCard()!;
+                remainingCard.IsChecked = true;
+                if (_selectionState.GetSelectedFiles().Count != 1 || !MoveSelectedButton.IsEnabled)
+                {
+                    throw new InvalidOperationException("The remaining group could not be selected after organization.");
+                }
+
+                report = "PASS: cancelled or failed scans discard unpublished results; published results and remaining groups are safely selectable.";
             }
             catch (Exception exception)
             {
@@ -579,6 +739,22 @@ public sealed partial class MainPage
         public void UpsertRange(IReadOnlyCollection<AnalyzedFileRecord> records) => throw new NotSupportedException();
         public int RemoveMissingUnderRoot(string rootPath, IReadOnlyCollection<string> currentPaths, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public int DeleteAll() => throw new IOException("Simulated test failure");
+    }
+
+    private void AssertNoScanResults(string stage, string staleCachePath)
+    {
+        if (_resultsPublished || _duplicateGroups.Count != 0 || _similarGroups.Count != 0 || _selectionState.GetSelectedFiles().Count != 0 ||
+            AutoSelectButton.IsEnabled || MoveSelectedButton.IsEnabled ||
+            GroupResultsHost.ItemsSource is not IReadOnlyList<DuplicateGroup> { Count: 0 } ||
+            SimilarResultsHost.ItemsSource is not IReadOnlyList<SimilarImageGroup> { Count: 0 } ||
+            NoDuplicateResultsText.Visibility != Visibility.Visible || NoSimilarResultsText.Visibility != Visibility.Visible)
+        {
+            throw new InvalidOperationException($"Unpublished scan results remain available after {stage}.");
+        }
+        if (_analysisResultStore?.FindByPath(staleCachePath) is null)
+        {
+            throw new InvalidOperationException($"The stale cache record was removed after {stage}.");
+        }
     }
 
     private static async Task WaitForCacheUiTestAsync(Func<bool> condition, string stage)

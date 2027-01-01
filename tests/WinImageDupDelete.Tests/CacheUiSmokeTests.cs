@@ -44,6 +44,10 @@ public sealed class CacheUiSmokeTests
         string backupMarker = Path.Combine(backups, "ui-test-backup.db");
         string first = Path.Combine(images, "first.bmp");
         string second = Path.Combine(images, "second.bmp");
+        string third = Path.Combine(images, "third.bmp");
+        string movedFirst = Path.Combine(root, "first.bmp");
+        string movedSecond = Path.Combine(root, "second.bmp");
+        string movedThird = Path.Combine(root, "third.bmp");
         string vertical = Path.Combine(root, "vertical.bmp");
         var errors = new List<string>();
         var processes = new List<Command>();
@@ -187,7 +191,7 @@ public sealed class CacheUiSmokeTests
                 markerHandle = null;
                 if (ownsRoot)
                 {
-                    foreach (string path in new[] { first, second, vertical, backupMarker, pidPath, readyPath, reportPath,
+                    foreach (string path in new[] { first, second, third, movedFirst, movedSecond, movedThird, vertical, backupMarker, pidPath, readyPath, reportPath,
                         dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal" })
                     {
                         try { File.Delete(path); }

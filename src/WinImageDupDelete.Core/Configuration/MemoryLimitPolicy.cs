@@ -69,6 +69,12 @@ public static class MemoryLimitPolicy
         return limitBytes;
     }
 
+    public static long GetAdvancedFeatureCacheBudgetBytes(long limitBytes)
+    {
+        ValidateManualLimitBytes(limitBytes);
+        return Math.Min(limitBytes / 32, 64L * 1024 * 1024);
+    }
+
     public static ScanResourceLimits CreateScanLimits(long limitBytes, int processorCount)
     {
         ValidateManualLimitBytes(limitBytes);

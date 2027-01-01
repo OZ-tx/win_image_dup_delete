@@ -12,7 +12,7 @@ Windowsネイティブアプリとして、指定フォルダー内の画像フ�
 
 ### Phase 0：基盤と設計（実装済み）
 
-WinUI 3 / C# / MSIX、SQLite基盤、レイヤー分離、画像形式の選別、メモリ方針を整備。当初は.NET 10を採用し、現行のアプリは.NET 11をターゲットとする。Developer Mode有効化後のMSIX起動を確認済み。
+WinUI 3 / C# / MSIX、SQLite基盤、レイヤー分離、画像形式の選別、メモリ方針を整備。当初は.NET 10を採用し、現在は全プロジェクトで.NET 11をターゲットとする。Developer Mode有効化後のMSIX起動を確認済み。
 
 ### Phase 1：完全一致MVP（実装済み）
 
@@ -20,7 +20,7 @@ WinUI 3 / C# / MSIX、SQLite基盤、レイヤー分離、画像形式の選別�
 
 ### Phase 2：類似画像判定（オプション、実装済み）
 
-DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索を実装。しきい値が100%未満の場合、pHash候補にCPUでエッジ構造検証を適用し、CPUモードではORB/Visual Vocabularyによるトリミング候補検索とSSIM詳細比較を個別に有効化できる。100%ではCPU pHashフォールバックとCPU詳細分析を省略し、CUDA利用時はpHash一致候補を表示する。100%かつCUDA無効・利用不可時は完全一致のみを扱う。詳細は[仕様書](docs/specification.md)を参照。
+DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索を実装。しきい値が100%未満の場合、pHash候補にCPUでエッジ構造検証を適用し、CPUモードではORB/Visual Vocabularyによるトリミング候補検索とSSIM詳細比較を個別に有効化できる。エッジ・SSIM用の特徴は、メモリ目標に応じた容量内でスキャン中に再利用する。100%ではCPU pHashフォールバックとCPU詳細分析を省略し、CUDA利用時はpHash一致候補を表示する。100%かつCUDA無効・利用不可時は完全一致のみを扱う。詳細は[仕様書](docs/specification.md)を参照。
 
 ### Phase 3：DBキャッシュと再実行の高速化（基本機能実装済み）
 
@@ -40,20 +40,20 @@ DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索を実�
 
 ## 開発・検証
 
-- `global.json`で指定された.NET 11.0.101 SDK（`latestFeature`ロールフォワード）とWindows App SDK対応のWindows開発環境が必要。アプリは.NET 11、Core・Infrastructure・テストは.NET 10をターゲットとするため、テスト実行には.NET 10ランタイムも必要。
+- `global.json`で指定された.NET 11.0.101 SDK（`latestFeature`ロールフォワード）とWindows App SDK対応のWindows開発環境が必要。アプリ、Core、Infrastructure、テストはすべて.NET 11を対象とする。
 - ソリューション全体のビルド：`dotnet build WinImageDupDelete.slnx`
 - テストとカバレッジ収集：`dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --collect:"XPlat Code Coverage"`
-- 実アプリのキャッシュ更新・自動選択UIテスト：`$env:WIN_IMAGE_DUP_RUN_UI_TESTS='1'; dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "FullyQualifiedName~CacheUiSmokeTests"`。Windowsの対話デスクトップとMSIX開発環境が必要で、実行前にアプリを閉じる。通常のテスト実行ではスキップし、実行後は`Remove-Item Env:\WIN_IMAGE_DUP_RUN_UI_TESTS`で環境変数を解除する。
+- 実アプリのUI統合テスト：`$env:WIN_IMAGE_DUP_RUN_UI_TESTS='1'; dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "FullyQualifiedName~CacheUiSmokeTests"`。Windowsの対話デスクトップとMSIX開発環境が必要で、実行前にアプリを閉じる。通常のテスト実行ではスキップし、実行後は`Remove-Item Env:\WIN_IMAGE_DUP_RUN_UI_TESTS`で環境変数を解除する。
 - 完全一致とpHashキャッシュの合成データ測定：`$env:WIN_IMAGE_DUP_RUN_PERF_TESTS='1'; dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "FullyQualifiedName~ScanPerformanceTests" --logger "console;verbosity=detailed"`。一時領域に合成ファイル5,000件を作り、通常のテストではスキップする。実行後は`Remove-Item Env:\WIN_IMAGE_DUP_RUN_PERF_TESTS`で環境変数を解除する。
 - 書式検証：`dotnet format WinImageDupDelete.slnx --verify-no-changes --no-restore`
 - MSIXの生成・端末へのインストールには、開発者モードまたは信頼済み証明書による署名が必要。
-- Visual StudioでのMSIXデバッグ設定と構成不整合の対処は[開発ガイド](docs/development.md)を参照。開発ガイドには.NET 10時点の記述が残るため、現行のターゲットは上記を参照する。
+- Visual StudioでのMSIXデバッグ設定と構成不整合の対処は[開発ガイド](docs/development.md)を参照。
 
 ### GitHub Actions
 
 - `.github/workflows/ci.yml`は`main`向けPull Requestの作成・更新・再オープン時に、Windows上のReleaseビルド、書式検証、CUDA実機テストを除くxUnitテスト、Coberturaカバレッジartifactの生成を行う。CodeQLと依存関係レビューもPR時に実行する。PRのないブランチへのpushや`main`へのpushでは、このCIワークフローは起動しない。
 - `.github/workflows/publish.yml`は`main`へのpush時（通常はPRマージ後）にWindows x64向け単一EXEを発行し、Actions artifactとして保存するよう設定されている。
-- **現行設定の注意:** CI・発行workflowは.NET 10 SDKを指定し、発行時のフレームワークも`net10.0-windows10.0.17763.0`に固定されている。一方、アプリと`global.json`は.NET 11を指定しており、設定が不一致。workflowの修正と実行確認が必要。
+- CI・CodeQL・発行workflowは`global.json`に基づいて.NET SDKをセットアップし、発行対象は`net11.0-windows10.0.17763.0`とする。変更後のGitHub Actions実行は要確認。
 - workflowでの回避策やチェックの実行結果など、GitHub Actionsのトラブルシューティングと未確認事項は[開発ガイド](docs/development.md)を参照。
 - リポジトリ設定でDependency graphとCode scanning/CodeQLを有効にする。Branch protectionまたはRulesetで`Build, test, and coverage`、`CodeQL analysis`、`Dependency review`をRequired status checksに指定する。
 - GitHub Actionsの`coverage-report` artifactからCobertura形式のレポートをダウンロードできる。PRコメントへの自動投稿やカバレッジ率の閾値は設定していない。

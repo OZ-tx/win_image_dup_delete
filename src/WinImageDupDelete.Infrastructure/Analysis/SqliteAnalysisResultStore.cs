@@ -75,6 +75,12 @@ public sealed class SqliteAnalysisResultStore : IAnalysisResultStore
             migrateCommand.ExecuteNonQuery();
         }
 
+        using var indexCommand = connection.CreateCommand();
+        indexCommand.Transaction = transaction;
+        indexCommand.CommandText =
+            "CREATE INDEX IF NOT EXISTS IX_AnalyzedFiles_Path_NoCase ON AnalyzedFiles (Path COLLATE NOCASE);";
+        indexCommand.ExecuteNonQuery();
+
         transaction.Commit();
     }
 
@@ -98,14 +104,7 @@ public sealed class SqliteAnalysisResultStore : IAnalysisResultStore
             return null;
         }
 
-        return new AnalyzedFileRecord(
-            reader.GetString(0),
-            reader.GetInt64(1),
-            new DateTimeOffset(reader.GetInt64(2), TimeSpan.Zero),
-            reader.IsDBNull(3) ? null : reader.GetString(3),
-            reader.GetInt32(4),
-            new DateTimeOffset(reader.GetInt64(5), TimeSpan.Zero),
-            reader.IsDBNull(6) ? null : ulong.Parse(reader.GetString(6), NumberStyles.HexNumber));
+        return ReadRecord(reader);
     }
 
     public void Upsert(AnalyzedFileRecord record)
@@ -258,14 +257,24 @@ public sealed class SqliteAnalysisResultStore : IAnalysisResultStore
 
     private static AnalyzedFileRecord ReadRecord(SqliteDataReader reader)
     {
+        var path = reader.GetString(0);
+        ulong? perceptualHash = null;
+        if (!reader.IsDBNull(6))
+        {
+            if (!ulong.TryParse(reader.GetString(6), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hash))
+            {
+                throw new AnalysisCacheDataException($"分析キャッシュのpHashが不正です: {path}");
+            }
+            perceptualHash = hash;
+        }
         return new AnalyzedFileRecord(
-            reader.GetString(0),
+            path,
             reader.GetInt64(1),
             new DateTimeOffset(reader.GetInt64(2), TimeSpan.Zero),
             reader.IsDBNull(3) ? null : reader.GetString(3),
             reader.GetInt32(4),
             new DateTimeOffset(reader.GetInt64(5), TimeSpan.Zero),
-            reader.IsDBNull(6) ? null : ulong.Parse(reader.GetString(6), NumberStyles.HexNumber));
+            perceptualHash);
     }
 
     private static void ValidateRecord(AnalyzedFileRecord record)
