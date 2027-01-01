@@ -86,6 +86,25 @@ public sealed class SqliteAnalysisResultStoreTests
     }
 
     [Fact]
+    public void RemoveMissingUnderRoot_CancellationKeepsExistingRecords()
+    {
+        using var directory = new TemporaryDirectory();
+        using var cancellation = new CancellationTokenSource();
+        var root = Path.Combine(directory.Path, "photos");
+        var keep = Path.Combine(root, "keep.jpg");
+        var stale = Path.Combine(root, "stale.jpg");
+        var store = new SqliteAnalysisResultStore(Path.Combine(directory.Path, "analysis.db"));
+        store.Initialize();
+        var now = DateTimeOffset.UtcNow;
+        store.UpsertRange(new[] { keep, stale }.Select(path => new AnalyzedFileRecord(path, 1, now, "sha", 1, now)).ToArray());
+
+        Assert.Throws<OperationCanceledException>(() => store.RemoveMissingUnderRoot(root,
+            new CancellingPaths(keep, cancellation), cancellation.Token));
+        Assert.NotNull(store.FindByPath(keep));
+        Assert.NotNull(store.FindByPath(stale));
+    }
+
+    [Fact]
     public void DeleteAll_RemovesCachedRecords()
     {
         using var directory = new TemporaryDirectory();
@@ -131,6 +150,20 @@ public sealed class SqliteAnalysisResultStoreTests
         Assert.NotNull(migrated);
         Assert.Equal("old-sha", migrated!.Sha256);
         Assert.Null(migrated.PerceptualHash);
+    }
+
+    private sealed class CancellingPaths(string path, CancellationTokenSource cancellation) : IReadOnlyCollection<string>
+    {
+        public int Count => 2;
+
+        public IEnumerator<string> GetEnumerator()
+        {
+            yield return path;
+            cancellation.Cancel();
+            yield return path;
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     private sealed class TemporaryDirectory : IDisposable

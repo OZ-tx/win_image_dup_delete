@@ -2,14 +2,12 @@ using System.Collections.Concurrent;
 using System.Security;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
+using WinImageDupDelete.Core.Configuration;
 
 namespace WinImageDupDelete.Core.Analysis;
 
 public sealed class SimilarImageScanner
 {
-    private const int AnalysisConcurrencyLimit = 2;
-    private const int ImageBatchSize = 32;
-    private const int BufferSize = 128 * 1024;
     private const int AnalysisMethodVersion = 1;
 
     public async Task<SimilarImageScanResult> ScanAsync(
@@ -19,10 +17,13 @@ public sealed class SimilarImageScanner
         IProgress<SimilarImageScanProgress>? progress = null,
         CancellationToken cancellationToken = default,
         IPerceptualHashComputer? hashComputer = null,
-        IAnalysisResultStore? resultStore = null)
+        IAnalysisResultStore? resultStore = null,
+        ScanResourceLimits? resourceLimits = null)
     {
         ArgumentNullException.ThrowIfNull(imagePaths);
         ArgumentNullException.ThrowIfNull(decodePixelsAsync);
+        resourceLimits ??= MemoryLimitPolicy.CreateScanLimits(long.MaxValue, Environment.ProcessorCount);
+        resourceLimits.Validate();
         var maximumHammingDistance = SimilarityThresholdPolicy.GetMaximumHammingDistance(minimumSimilarityPercent);
 
         var files = new List<AnalyzedSimilarImage>();
@@ -31,10 +32,10 @@ public sealed class SimilarImageScanner
         var completed = 0;
         progress?.Report(new SimilarImageScanProgress(0, imagePaths.Count, "類似画像を分析中"));
 
-        for (var batchStart = 0; batchStart < imagePaths.Count; batchStart += ImageBatchSize)
+        for (var batchStart = 0; batchStart < imagePaths.Count; batchStart += resourceLimits.SimilarBatchSize)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var batchLength = Math.Min(ImageBatchSize, imagePaths.Count - batchStart);
+            var batchLength = Math.Min(resourceLimits.SimilarBatchSize, imagePaths.Count - batchStart);
             var batchPaths = imagePaths.Skip(batchStart).Take(batchLength).ToArray();
             var cachedRecords = resultStore?.FindByPaths(batchPaths) ?? new Dictionary<string, AnalyzedFileRecord>(StringComparer.OrdinalIgnoreCase);
             var decoded = new DecodedSimilarImage?[batchLength];
@@ -43,7 +44,7 @@ public sealed class SimilarImageScanner
                 new ParallelOptions
                 {
                     CancellationToken = cancellationToken,
-                    MaxDegreeOfParallelism = Math.Min(AnalysisConcurrencyLimit, Math.Max(1, Environment.ProcessorCount))
+                    MaxDegreeOfParallelism = resourceLimits.SimilarConcurrency
                 },
                 async (batchIndex, token) =>
                 {
@@ -51,7 +52,7 @@ public sealed class SimilarImageScanner
                     try
                     {
                         cachedRecords.TryGetValue(path, out var cachedRecord);
-                        decoded[batchIndex] = await AnalyzeFileAsync(path, decodePixelsAsync, cachedRecord, token).ConfigureAwait(false);
+                        decoded[batchIndex] = await AnalyzeFileAsync(path, decodePixelsAsync, cachedRecord, resourceLimits.HashBufferBytes, token).ConfigureAwait(false);
                     }
                     catch (Exception exception) when (
                         IsFileSystemException(exception) ||
@@ -110,6 +111,7 @@ public sealed class SimilarImageScanner
         string path,
         Func<string, CancellationToken, Task<byte[]>> decodePixelsAsync,
         AnalyzedFileRecord? cachedRecord,
+        int bufferSize,
         CancellationToken cancellationToken)
     {
         var fileInfo = new FileInfo(path);
@@ -131,7 +133,7 @@ public sealed class SimilarImageScanner
             FileMode.Open,
             FileAccess.Read,
             FileShare.Read,
-            BufferSize,
+            bufferSize,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         if (stream.Length != originalLength)
         {

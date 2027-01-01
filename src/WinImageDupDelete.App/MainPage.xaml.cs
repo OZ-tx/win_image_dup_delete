@@ -29,10 +29,25 @@ public sealed partial class MainPage : Page
     private const int MaximumSimilarityThresholdPercent = 100;
     private const string BackupOptionsKey = "AnalysisBackupOptions";
     private const string BackupLastSuccessKey = "AnalysisBackupLastSuccessUtcTicks";
+    private const string MemoryOptionsKey = "AnalysisMemoryOptions";
+    private const long Mebibyte = 1024L * 1024;
+    private const string AutoSelectionPreferencesKey = "AutoSelectionPreferences";
+    private static readonly (string Label, AutoSelectionPreference Preference)[] AutoSelectionChoices =
+    [
+        ("解像度が高い画像", new(AutoSelectionCriterion.Resolution, true)),
+        ("解像度が低い画像", new(AutoSelectionCriterion.Resolution, false)),
+        ("ファイルサイズが大きい画像", new(AutoSelectionCriterion.FileSize, true)),
+        ("ファイルサイズが小さい画像", new(AutoSelectionCriterion.FileSize, false)),
+        ("更新日時が新しい画像", new(AutoSelectionCriterion.LastModified, true)),
+        ("更新日時が古い画像", new(AutoSelectionCriterion.LastModified, false)),
+        ("フォルダー階層が浅い画像", new(AutoSelectionCriterion.FolderDepth, false)),
+        ("フォルダー階層が深い画像", new(AutoSelectionCriterion.FolderDepth, true))
+    ];
     private readonly DuplicateScanner _scanner = new();
     private readonly SimilarImageScanner _similarImageScanner = new();
     private readonly FileOrganizationService _organizationService = new();
     private readonly SqliteAnalysisBackupService _backupService;
+    private readonly string _analysisDatabasePath;
     private readonly DispatcherQueueTimer _backupTimer;
     private IAnalysisResultStore? _analysisResultStore;
     private string? _analysisCacheWarning;
@@ -43,6 +58,11 @@ public sealed partial class MainPage : Page
     private IReadOnlyList<DuplicateGroup> _duplicateGroups = [];
     private IReadOnlyList<SimilarImageGroup> _similarGroups = [];
     private DuplicateSelectionState _selectionState = new([], []);
+    private AutoSelectionPreference[] _autoSelectionPreferences = AutoSelectionPreferences.Default();
+    private bool _invalidAutoSelectionPreferences;
+#if CACHE_UI_TEST
+    private object? _testAutoSelectionPreferences;
+#endif
     private bool _updatingSelection;
     private int _similarityThresholdPercent = DefaultSimilarityThresholdPercent;
     private bool _useCudaWhenAvailable = true;
@@ -61,6 +81,15 @@ public sealed partial class MainPage : Page
     private DateTimeOffset? _lastSuccessfulBackupUtc;
     private DateTimeOffset? _lastBackupFailureUtc;
     private bool _invalidBackupLastSuccess;
+    private long? _installedMemoryBytes;
+    private long? _memoryLimitBytes;
+    private bool _memoryUsePercentage = true;
+    private long _memorySettingValue = MemoryLimitPolicy.DefaultPercentage;
+#if CACHE_UI_TEST
+    private object? _testMemoryOptions;
+    private object? _testBackupOptions;
+    private Func<MemorySnapshot>? _testMemorySnapshot;
+#endif
 #if DEBUG
     private string? _lastDisplayedSimilarityStage;
     private bool _suppressThumbnailsSetting;
@@ -97,9 +126,9 @@ public sealed partial class MainPage : Page
 #else
         var databasePath = LocalAppDataDatabasePath.GetDatabasePath();
 #endif
+        _analysisDatabasePath = databasePath;
         var analysisResultStore = new SqliteAnalysisResultStore(databasePath);
         _backupService = new SqliteAnalysisBackupService(databasePath);
-        DatabasePathText.Text = $"分析DB: {databasePath}";
         try
         {
             analysisResultStore.Initialize();
@@ -111,7 +140,6 @@ public sealed partial class MainPage : Page
             ShowStatus("分析DBを利用できません", $"キャッシュを無効にして続行します。{exception.Message}", InfoBarSeverity.Warning);
         }
 
-        ClearAnalysisCacheButton.IsEnabled = _analysisResultStore is not null;
 #if !CACHE_UI_TEST
         LoadBackupSettings();
 #endif
@@ -121,11 +149,9 @@ public sealed partial class MainPage : Page
         Loaded += MainPage_Loaded;
         Unloaded += MainPage_Unloaded;
 
-        var installedMemoryBytes = PhysicalMemoryProvider.TryGetInstalledMemoryBytes();
-        var automaticLimitBytes = MemoryLimitPolicy.GetAutomaticLimitBytes(installedMemoryBytes);
-        MemoryLimitStatusText.Text = automaticLimitBytes is long limitBytes
-            ? $"メモリ上限の初期値: 搭載メモリの10%（{FormatBytes(limitBytes)}）。設定可能な上限: 80%。"
-            : "搭載メモリ量を取得できません。手動でメモリ上限を設定するまでスキャンは開始できません。";
+        _installedMemoryBytes = PhysicalMemoryProvider.TryGetInstalledMemoryBytes();
+        LoadMemoryOptions();
+        LoadAutoSelectionPreferences();
 #if CACHE_UI_TEST
         AttachCacheUiTest(cacheUiTestRoot);
 #endif
@@ -148,7 +174,7 @@ public sealed partial class MainPage : Page
 
             _selectedFolder = folder.Path;
             SelectedFolderText.Text = _selectedFolder;
-            StartScanButton.IsEnabled = true;
+            UpdateStartScanButton();
             _duplicateGroups = [];
             _similarGroups = [];
             _selectionState = new DuplicateSelectionState([], []);
@@ -318,17 +344,15 @@ public sealed partial class MainPage : Page
         }
     }
 
-    private async void ClearAnalysisCacheButton_Click(object sender, RoutedEventArgs e)
+    private async Task<(string Title, string Message, InfoBarSeverity Severity)?> ClearAnalysisCacheAsync()
     {
         if (_isBusy)
         {
-            ShowStatus("処理中です", "現在の処理が完了してからキャッシュを消去してください。", InfoBarSeverity.Warning);
-            return;
+            return ("処理中です", "現在の処理が完了してからキャッシュを消去してください。", InfoBarSeverity.Warning);
         }
         if (_analysisResultStore is null)
         {
-            ShowStatus("分析DBを利用できません", _analysisCacheWarning ?? "キャッシュを消去できません。", InfoBarSeverity.Warning);
-            return;
+            return ("分析DBを利用できません", _analysisCacheWarning ?? "キャッシュを消去できません。", InfoBarSeverity.Warning);
         }
 
         var confirmation = new ContentDialog
@@ -342,30 +366,129 @@ public sealed partial class MainPage : Page
         };
         if (await ShowTrackedDialogAsync(confirmation) != ContentDialogResult.Primary)
         {
-            return;
+            return null;
         }
         if (_isBusy)
         {
-            ShowStatus("処理中です", "現在の処理が完了してからキャッシュを消去してください。", InfoBarSeverity.Warning);
-            return;
+            return ("処理中です", "現在の処理が完了してからキャッシュを消去してください。", InfoBarSeverity.Warning);
+        }
+        if (_analysisResultStore is not { } store)
+        {
+            return ("分析DBを利用できません", _analysisCacheWarning ?? "キャッシュを消去できません。", InfoBarSeverity.Warning);
         }
 
         SetScanningState(true);
         try
         {
-            var store = _analysisResultStore;
             var removedCount = await Task.Run(store.DeleteAll);
             _analysisCacheWarning = null;
-            ShowStatus("分析キャッシュを消去しました", $"{removedCount:N0} 件の記録を削除しました。", InfoBarSeverity.Success);
+            return ("分析キャッシュを消去しました", $"{removedCount:N0} 件の記録を削除しました。", InfoBarSeverity.Success);
         }
         catch (Exception exception) when (IsAnalysisCacheException(exception))
         {
             DisableAnalysisCache(exception);
+            return ("分析DBを利用できません", $"キャッシュを無効にしました。{exception.Message}", InfoBarSeverity.Warning);
         }
         finally
         {
             SetScanningState(false);
         }
+    }
+
+    private void LoadMemoryOptions()
+    {
+#if CACHE_UI_TEST
+        var stored = _testMemoryOptions;
+#else
+        ApplicationData.Current.LocalSettings.Values.TryGetValue(MemoryOptionsKey, out var stored);
+#endif
+        string? error = null;
+        if (stored is null && _installedMemoryBytes is null)
+        {
+            _memoryUsePercentage = false;
+            _memorySettingValue = 0;
+        }
+        else if (stored is not null)
+        {
+            if (stored is ApplicationDataCompositeValue options &&
+                options.TryGetValue("Mode", out var mode) && mode is string modeName &&
+                options.TryGetValue("Value", out var rawValue) && rawValue is long savedValue &&
+                (modeName == "Percent" || modeName == "MiB"))
+            {
+                _memoryUsePercentage = modeName == "Percent";
+                _memorySettingValue = savedValue;
+            }
+            else
+            {
+                error = "保存されたメモリ設定が不正です。オプションで再設定してください。";
+            }
+        }
+
+        if (error is null && TryCalculateMemoryLimit(_memoryUsePercentage, _memorySettingValue, out var limit, out error))
+        {
+            _memoryLimitBytes = limit;
+        }
+        else
+        {
+            _memoryLimitBytes = null;
+            var previousMessage = StatusInfoBar.IsOpen ? $"{StatusInfoBar.Message} " : string.Empty;
+            ShowStatus("メモリ設定を確認してください", $"{previousMessage}{error} スキャンするにはオプションで設定してください。", InfoBarSeverity.Warning);
+        }
+    }
+
+    private bool TryCalculateMemoryLimit(bool usePercentage, long value, out long limit, out string? error)
+    {
+        limit = 0;
+        error = null;
+        try
+        {
+            if (usePercentage)
+            {
+                if (_installedMemoryBytes is null)
+                {
+                    error = "搭載メモリを取得できないため、MiB単位で手動設定してください。";
+                    return false;
+                }
+                if (value is < 1 or > MemoryLimitPolicy.MaximumPercentage)
+                {
+                    error = $"割合は1～{MemoryLimitPolicy.MaximumPercentage}%で指定してください。";
+                    return false;
+                }
+                limit = MemoryLimitPolicy.GetAutomaticLimitBytes(_installedMemoryBytes, (int)value)!.Value;
+            }
+            else
+            {
+                if (value <= 0 || value > long.MaxValue / Mebibyte)
+                {
+                    error = "手動上限は正のMiB単位の整数で指定してください。";
+                    return false;
+                }
+                limit = MemoryLimitPolicy.ValidateManualLimitBytes(value * Mebibyte, _installedMemoryBytes);
+            }
+            if (limit <= 0)
+            {
+                error = "メモリ上限を計算できません。";
+                return false;
+            }
+            return true;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            error = "手動上限は搭載メモリの1～80%に収めてください。";
+            return false;
+        }
+    }
+
+    private string GetMemoryStatus()
+    {
+        return _memoryLimitBytes is long limit
+            ? $"分析時のメモリ目標: {FormatBytes(limit)}（{(_memoryUsePercentage ? $"搭載量の{_memorySettingValue}%" : $"手動 {_memorySettingValue:N0} MiB")}）。プロセス全体の専有メモリを監視します。"
+            : "メモリ上限が未設定または不正です。オプションで設定するまでスキャンできません。";
+    }
+
+    private void UpdateStartScanButton()
+    {
+        StartScanButton.IsEnabled = !_isBusy && _selectedFolder is not null && _memoryLimitBytes is > 0;
     }
 
     private async void OptionsButton_Click(object sender, RoutedEventArgs e)
@@ -375,6 +498,32 @@ public sealed partial class MainPage : Page
             ShowStatus("処理中です", "現在の処理が完了してからオプションを変更してください。", InfoBarSeverity.Warning);
             return;
         }
+        var memoryMode = new ComboBox { Header = "メモリ目標の指定方法", HorizontalAlignment = HorizontalAlignment.Stretch };
+        memoryMode.Items.Add(new ComboBoxItem { Content = "搭載メモリに対する割合", IsEnabled = _installedMemoryBytes is not null });
+        memoryMode.Items.Add(new ComboBoxItem { Content = "手動（MiB）" });
+        memoryMode.SelectedIndex = _memoryUsePercentage && _installedMemoryBytes is not null ? 0 : 1;
+        var percentageBox = new TextBox
+        {
+            Header = "搭載メモリに対する割合（1～80%）",
+            Text = (_memoryUsePercentage ? _memorySettingValue : MemoryLimitPolicy.DefaultPercentage).ToString(CultureInfo.InvariantCulture),
+            IsEnabled = memoryMode.SelectedIndex == 0
+        };
+        var manualValue = !_memoryUsePercentage ? _memorySettingValue : (_memoryLimitBytes ?? 0) / Mebibyte;
+        var manualBox = new TextBox
+        {
+            Header = "手動メモリ目標（MiB）",
+            Text = manualValue > 0 ? manualValue.ToString(CultureInfo.InvariantCulture) : string.Empty,
+            IsEnabled = memoryMode.SelectedIndex == 1
+        };
+        var memoryValidation = new TextBlock { Visibility = Visibility.Collapsed, TextWrapping = TextWrapping.Wrap };
+        memoryMode.SelectionChanged += (_, _) =>
+        {
+            percentageBox.IsEnabled = memoryMode.SelectedIndex == 0;
+            manualBox.IsEnabled = memoryMode.SelectedIndex == 1;
+            memoryValidation.Visibility = Visibility.Collapsed;
+        };
+        percentageBox.TextChanged += (_, _) => memoryValidation.Visibility = Visibility.Collapsed;
+        manualBox.TextChanged += (_, _) => memoryValidation.Visibility = Visibility.Collapsed;
         var backupToggle = new ToggleSwitch
         {
             Header = "分析DBの自動バックアップ",
@@ -404,6 +553,20 @@ public sealed partial class MainPage : Page
         };
 #endif
         var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new TextBlock { Text = "メモリ設定", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        content.Children.Add(memoryMode);
+        content.Children.Add(percentageBox);
+        content.Children.Add(manualBox);
+        content.Children.Add(memoryValidation);
+        content.Children.Add(new TextBlock { Text = GetMemoryStatus(), TextWrapping = TextWrapping.Wrap });
+        content.Children.Add(new TextBlock
+        {
+            Text = _installedMemoryBytes is long installed
+                ? $"搭載メモリ: {FormatBytes(installed)}。初期値は10%、最大80%です。目標を超えるか空きメモリが不足すると分析を中止します。目標はプロセス全体の専有メモリであり、一時的な超過は防げません。"
+                : "搭載メモリを取得できないためMiBで指定してください。搭載量の80%以内かは自動確認できません。目標を超えるか空きメモリが不足すると分析を中止します。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8
+        });
         content.Children.Add(new TextBlock { Text = "バックアップ設定", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         content.Children.Add(backupToggle);
         content.Children.Add(intervalBox);
@@ -414,6 +577,24 @@ public sealed partial class MainPage : Page
             TextWrapping = TextWrapping.Wrap,
             Opacity = 0.8
         });
+        content.Children.Add(new TextBlock { Text = "分析キャッシュ", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        content.Children.Add(new TextBlock { Text = $"分析DB: {_analysisDatabasePath}", TextWrapping = TextWrapping.Wrap });
+        var clearCacheButton = new Button
+        {
+            Content = "分析キャッシュをすべて消去",
+            HorizontalAlignment = HorizontalAlignment.Left,
+            IsEnabled = _analysisResultStore is not null
+        };
+        content.Children.Add(clearCacheButton);
+        var cacheStatus = new InfoBar
+        {
+            IsOpen = _analysisResultStore is null,
+            IsClosable = true,
+            Title = "分析DBを利用できません",
+            Message = _analysisCacheWarning ?? "キャッシュを消去できません。",
+            Severity = InfoBarSeverity.Warning
+        };
+        content.Children.Add(cacheStatus);
 #if DEBUG
         content.Children.Add(new TextBlock { Text = "デバッグ設定", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         content.Children.Add(thumbnailToggle);
@@ -425,18 +606,81 @@ public sealed partial class MainPage : Page
         });
 #endif
 
+        var root = XamlRoot;
+        var scroll = new ScrollViewer
+        {
+            Content = content,
+            VerticalScrollMode = ScrollMode.Enabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Padding = new Thickness(0, 0, 24, 0),
+            MaxHeight = Math.Max(1, Math.Min(700, root.Size.Height * 0.6))
+        };
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
+            XamlRoot = root,
             Title = "オプション",
-            Content = content,
+            Content = scroll,
             PrimaryButtonText = "保存",
             CloseButtonText = "キャンセル",
             DefaultButton = ContentDialogButton.Primary
         };
+        var clearRequested = false;
+        FrameworkElement? returnTarget = null;
+        clearCacheButton.Click += (_, _) =>
+        {
+            cacheStatus.IsOpen = false;
+            clearRequested = true;
+            dialog.Hide();
+        };
+        dialog.Opened += (_, _) =>
+        {
+            if (returnTarget is { } target)
+            {
+                returnTarget = null;
+                target.StartBringIntoView();
+            }
+        };
         var selectedInterval = _backupIntervalDays;
+        var selectedMemoryMode = _memoryUsePercentage;
+        var selectedMemoryValue = _memorySettingValue;
+        var selectedMemoryLimit = _memoryLimitBytes ?? 0;
+        void ShowValidation(TextBlock message, string text)
+        {
+            message.Text = text;
+            message.Visibility = Visibility.Visible;
+            void OnLayoutUpdated(object? sender, object args)
+            {
+                message.LayoutUpdated -= OnLayoutUpdated;
+                if (message.Visibility == Visibility.Visible)
+                {
+                    message.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+                }
+            }
+            message.LayoutUpdated += OnLayoutUpdated;
+            message.InvalidateMeasure();
+        }
         dialog.PrimaryButtonClick += (_, args) =>
         {
+            var usePercentage = memoryMode.SelectedIndex == 0;
+            var memoryText = usePercentage ? percentageBox.Text : manualBox.Text;
+            if (memoryMode.SelectedIndex is < 0 or > 1 ||
+                !long.TryParse(memoryText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            {
+                ShowValidation(memoryValidation, "メモリ目標を整数で入力してください。");
+                args.Cancel = true;
+                return;
+            }
+            if (!TryCalculateMemoryLimit(usePercentage, value, out var limit, out var memoryError))
+            {
+                ShowValidation(memoryValidation, memoryError ?? "メモリ目標を確認してください。");
+                args.Cancel = true;
+                return;
+            }
+            selectedMemoryMode = usePercentage;
+            selectedMemoryValue = value;
+            selectedMemoryLimit = limit;
             if (!backupToggle.IsOn)
             {
                 return;
@@ -444,16 +688,52 @@ public sealed partial class MainPage : Page
             if (!int.TryParse(intervalBox.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var days) ||
                 days is < AnalysisBackupPolicy.MinimumIntervalDays or > AnalysisBackupPolicy.MaximumIntervalDays)
             {
-                validationMessage.Text = $"取得間隔は {AnalysisBackupPolicy.MinimumIntervalDays}～{AnalysisBackupPolicy.MaximumIntervalDays} 日の整数で入力してください。";
-                validationMessage.Visibility = Visibility.Visible;
+                ShowValidation(validationMessage, $"取得間隔は {AnalysisBackupPolicy.MinimumIntervalDays}～{AnalysisBackupPolicy.MaximumIntervalDays} 日の整数で入力してください。");
                 args.Cancel = true;
                 return;
             }
             selectedInterval = days;
         };
-        if (await ShowTrackedDialogAsync(dialog) != ContentDialogResult.Primary)
+        void Root_Changed(XamlRoot sender, XamlRootChangedEventArgs args)
         {
-            return;
+            scroll.MaxHeight = Math.Max(1, Math.Min(700, sender.Size.Height * 0.6));
+        }
+        root.Changed += Root_Changed;
+        try
+        {
+            while (true)
+            {
+                var result = await ShowTrackedDialogAsync(dialog);
+                if (!clearRequested)
+                {
+                    if (result != ContentDialogResult.Primary)
+                    {
+                        return;
+                    }
+                    break;
+                }
+
+                clearRequested = false;
+                var outcome = await ClearAnalysisCacheAsync();
+                clearCacheButton.IsEnabled = !_isBusy && _analysisResultStore is not null;
+                if (outcome is { } status)
+                {
+                    cacheStatus.Title = status.Title;
+                    cacheStatus.Message = status.Message;
+                    cacheStatus.Severity = status.Severity;
+                    cacheStatus.IsOpen = true;
+                    ShowStatus(status.Title, status.Message, status.Severity);
+                    returnTarget = cacheStatus;
+                }
+                else
+                {
+                    returnTarget = clearCacheButton;
+                }
+            }
+        }
+        finally
+        {
+            root.Changed -= Root_Changed;
         }
         if (_isBusy)
         {
@@ -463,15 +743,36 @@ public sealed partial class MainPage : Page
 
         try
         {
+            var memoryOptions = new ApplicationDataCompositeValue
+            {
+                ["Mode"] = selectedMemoryMode ? "Percent" : "MiB",
+                ["Value"] = selectedMemoryValue
+            };
+#if CACHE_UI_TEST
+            _testMemoryOptions = memoryOptions;
+#else
+            ApplicationData.Current.LocalSettings.Values[MemoryOptionsKey] = memoryOptions;
+#endif
+            _memoryUsePercentage = selectedMemoryMode;
+            _memorySettingValue = selectedMemoryValue;
+            _memoryLimitBytes = selectedMemoryLimit;
+            UpdateStartScanButton();
+            UpdateMoveButtonState();
             var backupOptions = new ApplicationDataCompositeValue
             {
                 ["Enabled"] = backupToggle.IsOn,
                 ["IntervalDays"] = selectedInterval
             };
+#if CACHE_UI_TEST
+            _testBackupOptions = backupOptions;
+#else
             ApplicationData.Current.LocalSettings.Values[BackupOptionsKey] = backupOptions;
+#endif
             if (_invalidBackupLastSuccess)
             {
+#if !CACHE_UI_TEST
                 ApplicationData.Current.LocalSettings.Values.Remove(BackupLastSuccessKey);
+#endif
                 _invalidBackupLastSuccess = false;
             }
             _backupEnabled = backupToggle.IsOn;
@@ -483,7 +784,7 @@ public sealed partial class MainPage : Page
         }
         catch (Exception exception) when (exception is COMException or InvalidOperationException or UnauthorizedAccessException or SecurityException)
         {
-            ShowStatus("オプションを保存できませんでした", exception.Message, InfoBarSeverity.Error);
+            ShowStatus("オプションを保存できませんでした", $"一部の設定が保存された可能性があります。オプションを再確認してください。{exception.Message}", InfoBarSeverity.Error);
             return;
         }
 
@@ -591,8 +892,26 @@ public sealed partial class MainPage : Page
         {
             return;
         }
+        if (_memoryLimitBytes is not long memoryLimit)
+        {
+            ShowStatus("メモリ目標を設定してください", "オプションで有効なメモリ目標を保存してからスキャンしてください。", InfoBarSeverity.Warning);
+            return;
+        }
 
         _scanCancellation = new CancellationTokenSource();
+        SetScanningState(true);
+        var watchdog = new AnalysisMemoryWatchdog(memoryLimit, ReadAnalysisMemory, _scanCancellation, TimeSpan.FromMilliseconds(200));
+        if (watchdog.CheckNow() is MemoryStop initialStop)
+        {
+            await watchdog.DisposeAsync();
+            _scanCancellation.Dispose();
+            _scanCancellation = null;
+            SetScanningState(false);
+            ShowMemoryStop(initialStop, memoryLimit);
+            return;
+        }
+        var watchdogDisposed = false;
+        var resourceLimits = MemoryLimitPolicy.CreateScanLimits(memoryLimit, Environment.ProcessorCount);
 #if DEBUG
         _lastDisplayedSimilarityStage = null;
         ScanDiagnostics.ConfigureThumbnails(_suppressThumbnailsSetting);
@@ -600,7 +919,6 @@ public sealed partial class MainPage : Page
 #endif
         CudaPerceptualHashComputer? cudaComputer = null;
         string? cudaUnavailableReason = null;
-        SetScanningState(true);
         _duplicateGroups = [];
         _similarGroups = [];
         _selectionState = new DuplicateSelectionState([], []);
@@ -624,7 +942,7 @@ public sealed partial class MainPage : Page
 #if DEBUG
             progress = ScanDiagnostics.TrackProgress(progress, item => item.Stage);
 #endif
-            var result = await ScanDuplicatesWithCacheFallbackAsync(_selectedFolder, progress, _scanCancellation.Token);
+            var result = await ScanDuplicatesWithCacheFallbackAsync(_selectedFolder, progress, _scanCancellation.Token, resourceLimits);
 #if DEBUG
             ScanDiagnostics.Record("完全一致スキャン完了", $"images={result.DiscoveredImageCount} groups={result.Groups.Count} issues={result.Issues.Count}");
 #endif
@@ -666,7 +984,8 @@ public sealed partial class MainPage : Page
                         result.ImagePaths,
                         similarityProgress,
                         _scanCancellation.Token,
-                        hashComputer);
+                        hashComputer,
+                        resourceLimits);
                 }
                 catch (Exception exception) when (
                     hashComputer is CudaPerceptualHashComputer cudaHashComputer &&
@@ -683,7 +1002,8 @@ public sealed partial class MainPage : Page
                             result.ImagePaths,
                             similarityProgress,
                             _scanCancellation.Token,
-                            hashComputer);
+                            hashComputer,
+                            resourceLimits);
                     }
                 }
             }
@@ -721,11 +1041,13 @@ public sealed partial class MainPage : Page
                 _issues.AddRange(similarityResult.Issues);
             }
 
+            watchdog.CheckNow();
+            _scanCancellation.Token.ThrowIfCancellationRequested();
             if (_analysisResultStore is not null && _issues.Count == 0)
             {
                 try
                 {
-                    _analysisResultStore.RemoveMissingUnderRoot(result.RootPath, result.ImagePaths);
+                    _analysisResultStore.RemoveMissingUnderRoot(result.RootPath, result.ImagePaths, _scanCancellation.Token);
                 }
                 catch (Exception exception) when (IsAnalysisCacheException(exception))
                 {
@@ -745,6 +1067,11 @@ public sealed partial class MainPage : Page
             RenderGroups();
             RenderIssues();
             UpdateMoveButtonState();
+            watchdog.CheckNow();
+            _scanCancellation.Token.ThrowIfCancellationRequested();
+            await watchdog.DisposeAsync();
+            watchdogDisposed = true;
+            _scanCancellation.Token.ThrowIfCancellationRequested();
 #if DEBUG
             ScanDiagnostics.Record("スキャン結果描画完了");
 #endif
@@ -785,8 +1112,21 @@ public sealed partial class MainPage : Page
 #if DEBUG
             ScanDiagnostics.Record("スキャンキャンセル");
 #endif
-            ScanSummaryText.Text = "スキャンをキャンセルしました。";
-            ShowStatus("スキャンをキャンセルしました", "ファイルの移動や削除は行っていません。", InfoBarSeverity.Informational);
+            if (watchdog.Failure is MemoryStop stop)
+            {
+                _duplicateGroups = [];
+                _similarGroups = [];
+                _selectionState = new DuplicateSelectionState([], []);
+                ResetResultViews();
+                RenderGroups();
+                ScanSummaryText.Text = "メモリの状態によりスキャンを中止しました。";
+                ShowMemoryStop(stop, memoryLimit);
+            }
+            else
+            {
+                ScanSummaryText.Text = "スキャンをキャンセルしました。";
+                ShowStatus("スキャンをキャンセルしました", "ファイルの移動や削除は行っていません。", InfoBarSeverity.Informational);
+            }
         }
         catch (Exception exception)
         {
@@ -808,6 +1148,10 @@ public sealed partial class MainPage : Page
             }
             finally
             {
+                if (!watchdogDisposed)
+                {
+                    await watchdog.DisposeAsync();
+                }
                 _scanCancellation.Dispose();
                 _scanCancellation = null;
                 SetScanningState(false);
@@ -819,6 +1163,324 @@ public sealed partial class MainPage : Page
     private void CancelScanButton_Click(object sender, RoutedEventArgs e)
     {
         _scanCancellation?.Cancel();
+    }
+
+    private void LoadAutoSelectionPreferences()
+    {
+#if CACHE_UI_TEST
+        var stored = _testAutoSelectionPreferences;
+#else
+        ApplicationData.Current.LocalSettings.Values.TryGetValue(AutoSelectionPreferencesKey, out var stored);
+#endif
+        if (stored is null)
+        {
+            _autoSelectionPreferences = AutoSelectionPreferences.Default();
+            _invalidAutoSelectionPreferences = false;
+        }
+        else
+        {
+            try
+            {
+                _autoSelectionPreferences = AutoSelectionPreferences.Parse(stored as string ?? throw new ArgumentException("保存された設定の形式が不正です。"));
+                _invalidAutoSelectionPreferences = false;
+            }
+            catch (ArgumentException)
+            {
+                _invalidAutoSelectionPreferences = true;
+                var previousMessage = StatusInfoBar.IsOpen ? $"{StatusInfoBar.Message} " : string.Empty;
+                ShowStatus("自動選択設定を確認してください", $"{previousMessage}保存された設定が不正です。自動選択設定を開いて保存し直してください。", InfoBarSeverity.Warning);
+            }
+        }
+        UpdateAutoSelectionSummary();
+    }
+
+    private void SaveAutoSelectionPreferences(AutoSelectionPreference[] preferences)
+    {
+        var encoded = AutoSelectionPreferences.Serialize(preferences);
+#if CACHE_UI_TEST
+        _testAutoSelectionPreferences = encoded;
+#else
+        ApplicationData.Current.LocalSettings.Values[AutoSelectionPreferencesKey] = encoded;
+#endif
+        _autoSelectionPreferences = preferences.ToArray();
+        _invalidAutoSelectionPreferences = false;
+        UpdateAutoSelectionSummary();
+        UpdateMoveButtonState();
+    }
+
+    private void UpdateAutoSelectionSummary()
+    {
+        AutoSelectionSettingsSummaryText.Text = _invalidAutoSelectionPreferences
+            ? "自動選択設定が不正です。設定を保存し直してください。"
+            : $"優先して残す画像: {string.Join(" → ", _autoSelectionPreferences.Select(preference => AutoSelectionChoices.Single(choice => choice.Preference == preference).Label))}。同じ場合はパス順。";
+    }
+
+    private async void AutoSelectionSettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy)
+        {
+            ShowStatus("処理中です", "現在の処理が完了してから自動選択設定を変更してください。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        var content = new StackPanel { Spacing = 10 };
+        content.Children.Add(new TextBlock
+        {
+            Text = "残したい画像を優先順に指定します。同じ条件が複数ある場合は次の条件で比較します。",
+            TextWrapping = TextWrapping.Wrap
+        });
+        var boxes = new List<ComboBox>();
+        for (var index = 0; index < 4; index++)
+        {
+            var box = new ComboBox { Header = $"第 {index + 1} 優先", HorizontalAlignment = HorizontalAlignment.Stretch };
+            box.Items.Add("指定しない");
+            foreach (var choice in AutoSelectionChoices)
+            {
+                box.Items.Add(choice.Label);
+            }
+            box.SelectedIndex = index < _autoSelectionPreferences.Length
+                ? Array.FindIndex(AutoSelectionChoices, choice => choice.Preference == _autoSelectionPreferences[index]) + 1
+                : 0;
+            boxes.Add(box);
+            content.Children.Add(box);
+        }
+        var error = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        content.Children.Add(error);
+        content.Children.Add(new TextBlock
+        {
+            Text = "1項目以上を上から順に指定してください。同じ項目は重複できません。指定した条件がすべて同じ場合はパス順で決めます。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8
+        });
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "自動選択設定",
+            Content = content,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "キャンセル",
+            DefaultButton = ContentDialogButton.Close
+        };
+        AutoSelectionPreference[]? selectedPreferences = null;
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            var selected = new List<AutoSelectionPreference>();
+            var seen = new HashSet<AutoSelectionCriterion>();
+            var hasGap = false;
+            foreach (var box in boxes)
+            {
+                if (box.SelectedIndex == 0)
+                {
+                    hasGap = true;
+                    continue;
+                }
+                if (box.SelectedIndex < 1 || box.SelectedIndex > AutoSelectionChoices.Length || hasGap)
+                {
+                    error.Text = "優先順位に空きを作らず、上から順に指定してください。";
+                    error.Visibility = Visibility.Visible;
+                    args.Cancel = true;
+                    return;
+                }
+                var preference = AutoSelectionChoices[box.SelectedIndex - 1].Preference;
+                if (!seen.Add(preference.Criterion))
+                {
+                    error.Text = "同じ項目を複数の優先順位に指定できません。";
+                    error.Visibility = Visibility.Visible;
+                    args.Cancel = true;
+                    return;
+                }
+                selected.Add(preference);
+            }
+            if (selected.Count == 0)
+            {
+                error.Text = "少なくとも1項目を指定してください。";
+                error.Visibility = Visibility.Visible;
+                args.Cancel = true;
+                return;
+            }
+            selectedPreferences = selected.ToArray();
+        };
+        if (await ShowTrackedDialogAsync(dialog) != ContentDialogResult.Primary)
+        {
+            return;
+        }
+        if (_isBusy || selectedPreferences is null)
+        {
+            ShowStatus("設定を保存できません", "処理状態と選択した条件を確認してください。", InfoBarSeverity.Warning);
+            return;
+        }
+        try
+        {
+            SaveAutoSelectionPreferences(selectedPreferences);
+            ShowStatus("自動選択設定を保存しました", "次回の自動選択から指定した優先順位を適用します。既存のマークは変更していません。", InfoBarSeverity.Informational);
+        }
+        catch (Exception exception) when (exception is COMException or InvalidOperationException or UnauthorizedAccessException or SecurityException or ArgumentException)
+        {
+            ShowStatus("自動選択設定を保存できませんでした", exception.Message, InfoBarSeverity.Error);
+        }
+    }
+
+    private async void AutoSelectButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy || _invalidAutoSelectionPreferences || _memoryLimitBytes is null || _selectedFolder is null || (_duplicateGroups.Count == 0 && _similarGroups.Count == 0))
+        {
+            ShowStatus("自動選択を開始できません", "自動選択設定、スキャン結果と処理状態を確認してください。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new TextBlock
+        {
+            Text = AutoSelectionSettingsSummaryText.Text,
+            TextWrapping = TextWrapping.Wrap
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = "既存のマークは維持して追加します。重複グループの安全条件を優先するため、常に最良の画像が残るとは限りません。情報を取得できない画像を含むグループは見送って通知します。選択後に画像を必ず確認してください。この操作では削除・移動しません。",
+            TextWrapping = TextWrapping.Wrap
+        });
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "削除候補の自動選択",
+            Content = content,
+            PrimaryButtonText = "マークを追加",
+            CloseButtonText = "キャンセル",
+            DefaultButton = ContentDialogButton.Close
+        };
+        if (await ShowTrackedDialogAsync(dialog) != ContentDialogResult.Primary)
+        {
+            return;
+        }
+        if (_isBusy || _invalidAutoSelectionPreferences || _selectedFolder is null)
+        {
+            ShowStatus("自動選択を開始できません", "現在の処理が完了してから再実行してください。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        await RunAutomaticSelectionAsync(_autoSelectionPreferences.ToArray());
+    }
+
+    private async Task RunAutomaticSelectionAsync(IReadOnlyList<AutoSelectionPreference> preferences)
+    {
+        if (_isBusy || _selectedFolder is null || _memoryLimitBytes is null)
+        {
+            throw new InvalidOperationException("自動選択を開始できる状態ではありません。");
+        }
+
+        var root = _selectedFolder;
+        var memoryLimit = _memoryLimitBytes.Value;
+        var resourceLimits = MemoryLimitPolicy.CreateScanLimits(memoryLimit, Environment.ProcessorCount);
+        var selected = _selectionState.GetSelectedFiles();
+        var previousSummary = ScanSummaryText.Text;
+        var cancellation = new CancellationTokenSource();
+        var selectionApplied = false;
+        _scanCancellation = cancellation;
+        SetScanningState(true);
+        var watchdog = new AnalysisMemoryWatchdog(memoryLimit, ReadAnalysisMemory, cancellation, TimeSpan.FromMilliseconds(200));
+        if (watchdog.CheckNow() is MemoryStop initialStop)
+        {
+            await watchdog.DisposeAsync();
+            _scanCancellation = null;
+            cancellation.Dispose();
+            SetScanningState(false);
+            ShowMemoryStop(initialStop, memoryLimit);
+            return;
+        }
+        var watchdogDisposed = false;
+        ScanProgressBar.Visibility = Visibility.Visible;
+        ScanProgressBar.IsIndeterminate = true;
+        ScanSummaryText.Text = "自動選択用の画像情報を確認しています...";
+        var lastReported = 0;
+        var progress = new Progress<(int Completed, int Total)>(value =>
+        {
+            if (!ReferenceEquals(_scanCancellation, cancellation) || value.Completed < lastReported)
+            {
+                return;
+            }
+            lastReported = value.Completed;
+            ScanProgressBar.IsIndeterminate = value.Total == 0;
+            ScanProgressBar.Value = value.Total == 0 ? 0 : value.Completed * 100d / value.Total;
+            ScanSummaryText.Text = $"自動選択用の画像情報を確認中: {value.Completed:N0} / {value.Total:N0} 件";
+        });
+
+        try
+        {
+            var files = _duplicateGroups.SelectMany(group => group.Files)
+                .Concat(_similarGroups.SelectMany(group => group.Files.Select(match => match.File))).ToArray();
+            var result = await Task.Run(async () =>
+            {
+                var metadata = await AutomaticSelectionMetadataReader.ReadAsync(root, files, progress, cancellation.Token, resourceLimits.HashConcurrency);
+                var plan = AutomaticSelectionPlanner.Create(_duplicateGroups, _similarGroups, selected, metadata.Metadata, preferences, cancellation.Token);
+                return (metadata, plan);
+            }, cancellation.Token);
+            watchdog.CheckNow();
+            cancellation.Token.ThrowIfCancellationRequested();
+            await watchdog.DisposeAsync();
+            watchdogDisposed = true;
+            cancellation.Token.ThrowIfCancellationRequested();
+            _selectionState = result.plan.SelectionState;
+            selectionApplied = true;
+            _updatingSelection = true;
+            try
+            {
+                foreach (var card in _fileSelections.ToArray())
+                {
+                    if (card.Tag is DuplicateFile file)
+                    {
+                        card.IsChecked = _selectionState.IsSelected(file.Path);
+                    }
+                }
+            }
+            finally
+            {
+                _updatingSelection = false;
+            }
+
+            _issues.AddRange(result.metadata.Issues);
+            RenderIssues();
+            if (result.metadata.Issues.Count > 0)
+            {
+                ShowStatus("一部のグループを自動選択できませんでした",
+                    $"{result.plan.AddedCount:N0} 件を追加し、情報を取得できない画像を含む {result.plan.SkippedGroupCount:N0} グループを見送りました。詳細はエラー一覧を確認してください。",
+                    InfoBarSeverity.Warning);
+            }
+            else
+            {
+                ShowStatus("自動選択が完了しました",
+                    $"{result.plan.AddedCount:N0} 件のマークを追加しました。画像と選択内容を確認・変更してから整理してください。",
+                    InfoBarSeverity.Informational);
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (watchdog.Failure is MemoryStop stop)
+            {
+                ShowMemoryStop(stop, memoryLimit);
+            }
+            else
+            {
+                ShowStatus("自動選択をキャンセルしました", "選択状態は変更していません。", InfoBarSeverity.Informational);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or COMException or
+                                          InvalidOperationException or ArgumentException or NotSupportedException or SecurityException or OverflowException)
+        {
+            var message = selectionApplied ? "選択状態を確認してください。" : "選択状態は変更していません。";
+            ShowStatus("自動選択に失敗しました", $"{message}{exception.Message}", InfoBarSeverity.Error);
+        }
+        finally
+        {
+            if (!watchdogDisposed)
+            {
+                await watchdog.DisposeAsync();
+            }
+            _scanCancellation = null;
+            cancellation.Dispose();
+            ScanSummaryText.Text = previousSummary;
+            ScanProgressBar.Visibility = Visibility.Collapsed;
+            SetScanningState(false);
+        }
     }
 
     private void OperationModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -951,16 +1613,17 @@ public sealed partial class MainPage : Page
     private async Task<DuplicateScanResult> ScanDuplicatesWithCacheFallbackAsync(
         string rootPath,
         IProgress<DuplicateScanProgress> progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ScanResourceLimits resourceLimits)
     {
         try
         {
-            return await Task.Run(() => _scanner.ScanAsync(rootPath, progress, cancellationToken, _analysisResultStore), cancellationToken);
+            return await Task.Run(() => _scanner.ScanAsync(rootPath, progress, cancellationToken, _analysisResultStore, resourceLimits), cancellationToken);
         }
         catch (Exception exception) when (_analysisResultStore is not null && IsAnalysisCacheException(exception))
         {
             DisableAnalysisCache(exception);
-            return await Task.Run(() => _scanner.ScanAsync(rootPath, progress, cancellationToken), cancellationToken);
+            return await Task.Run(() => _scanner.ScanAsync(rootPath, progress, cancellationToken, resourceLimits: resourceLimits), cancellationToken);
         }
     }
 
@@ -968,7 +1631,8 @@ public sealed partial class MainPage : Page
         IReadOnlyList<string> imagePaths,
         IProgress<SimilarImageScanProgress> progress,
         CancellationToken cancellationToken,
-        IPerceptualHashComputer hashComputer)
+        IPerceptualHashComputer hashComputer,
+        ScanResourceLimits resourceLimits)
     {
         try
         {
@@ -979,7 +1643,8 @@ public sealed partial class MainPage : Page
                 progress,
                 cancellationToken,
                 hashComputer,
-                _analysisResultStore), cancellationToken);
+                _analysisResultStore,
+                resourceLimits), cancellationToken);
         }
         catch (Exception exception) when (_analysisResultStore is not null && IsAnalysisCacheException(exception))
         {
@@ -990,7 +1655,8 @@ public sealed partial class MainPage : Page
                 ImagePixelDecoder.Decode32By32RgbaAsync,
                 progress,
                 cancellationToken,
-                hashComputer), cancellationToken);
+                hashComputer,
+                resourceLimits: resourceLimits), cancellationToken);
         }
     }
 
@@ -998,7 +1664,6 @@ public sealed partial class MainPage : Page
     {
         _analysisResultStore = null;
         _analysisCacheWarning = exception.Message;
-        ClearAnalysisCacheButton.IsEnabled = false;
         ShowStatus("分析DBを利用できません", $"キャッシュなしで続行します。{exception.Message}", InfoBarSeverity.Warning);
     }
 
@@ -1480,6 +2145,7 @@ public sealed partial class MainPage : Page
         }
 
         var selectedFiles = _selectionState.GetSelectedFiles();
+        AutoSelectButton.IsEnabled = !_isBusy && !_invalidAutoSelectionPreferences && _memoryLimitBytes is not null && _scanCancellation is null && (_duplicateGroups.Count > 0 || _similarGroups.Count > 0);
         MarkedFilesSummaryText.Text = selectedFiles.Count == 0
             ? "整理対象はありません。画像カードをクリックして対象をマークしてください。"
             : $"整理対象: {selectedFiles.Count:N0} 件（各グループに残すファイルがあることを確認してください）";
@@ -1509,20 +2175,20 @@ public sealed partial class MainPage : Page
             });
         }
 
-        IssuesExpander.Header = $"スキャン・整理時のエラー（{_issues.Count:N0} 件）";
+        IssuesExpander.Header = $"スキャン・自動選択・整理時のエラー（{_issues.Count:N0} 件）";
     }
 
     private void SetScanningState(bool isScanning)
     {
         _isBusy = isScanning;
         ChooseFolderButton.IsEnabled = !isScanning;
-        StartScanButton.IsEnabled = !isScanning && _selectedFolder is not null;
+        UpdateStartScanButton();
         CancelScanButton.IsEnabled = isScanning && _scanCancellation is not null;
         OperationModeComboBox.IsEnabled = !isScanning;
         ChooseDestinationButton.IsEnabled = !isScanning && OperationModeComboBox.SelectedIndex == 1;
         SimilaritySettingsButton.IsEnabled = !isScanning;
+        AutoSelectionSettingsButton.IsEnabled = !isScanning;
         OptionsButton.IsEnabled = !isScanning;
-        ClearAnalysisCacheButton.IsEnabled = !isScanning && _analysisResultStore is not null;
         foreach (var toggle in _fileSelections.ToArray())
         {
             toggle.IsEnabled = !isScanning;
@@ -1530,6 +2196,7 @@ public sealed partial class MainPage : Page
 
         if (isScanning)
         {
+            AutoSelectButton.IsEnabled = false;
             MoveSelectedButton.IsEnabled = false;
         }
         else
@@ -1541,6 +2208,29 @@ public sealed partial class MainPage : Page
     private void UpdateSimilaritySettingsButton()
     {
         SimilaritySettingsButton.Content = $"類似画像設定...（最低 {_similarityThresholdPercent}%）";
+    }
+
+    private void ShowMemoryStop(MemoryStop stop, long limitBytes)
+    {
+        var message = stop.Reason switch
+        {
+            MemoryStopReason.LimitExceeded => $"プロセスの専有メモリ {FormatBytes(stop.Snapshot!.PrivateBytes)} が目標 {FormatBytes(limitBytes)} に達しました。上限を見直すか、対象を分けてください。",
+            MemoryStopReason.SystemMemoryLow => $"利用可能な物理メモリが {FormatBytes(stop.Snapshot!.AvailablePhysicalBytes)} まで減少しました。他のアプリを閉じてから再実行してください。",
+            MemoryStopReason.MonitoringFailed => $"メモリを監視できません: {stop.Error}",
+            _ => throw new ArgumentOutOfRangeException(nameof(stop))
+        };
+        ShowStatus("メモリの状態により分析を中止しました", $"{message} ファイルの削除・移動は行っていません。", InfoBarSeverity.Warning);
+    }
+
+    private MemorySnapshot ReadAnalysisMemory()
+    {
+#if CACHE_UI_TEST
+        if (_testMemorySnapshot is not null)
+        {
+            return _testMemorySnapshot();
+        }
+#endif
+        return PhysicalMemoryProvider.GetCurrentSnapshot();
     }
 
     private void ShowStatus(string title, string message, InfoBarSeverity severity)

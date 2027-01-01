@@ -298,6 +298,16 @@ Dependency graphは有効化済み。Dependabot alertsは推奨したが有効�
 
 ## よくあるエラー
 
+### `CS2005: Missing file specification for '/win32icon:"'`
+
+`ApplicationIcon`に改行や余分な空白を含むパスが設定されると、共有コンパイラーを使わないビルドなどでアイコンの引数が正しく渡らない場合がある。アプリプロジェクトでは既存の`Assets\AppIcon.ico`を1行のプロパティ値として指定する。次のビルドで確認できる。
+
+```powershell
+dotnet build src\WinImageDupDelete.App\WinImageDupDelete.App.csproj --configuration Release --no-restore -p:UseSharedCompilation=false -p:PublishReadyToRun=false -p:EnableSourceLink=false
+```
+
+ローカルで上記ビルドを確認した。GitHub ActionsのCodeQL Analyzeが成功するかは修正を反映した後の実行で確認する。なお、現在の`global.json`は.NET 11 SDKを指定する一方、CodeQLを含むworkflowは.NET 10をセットアップしているため、ランナーに必要な.NET 11 SDKがあることも確認する。
+
 ### `The project needs to be deployed before we can debug`
 
 MSIXデバッグに必要な配置が構成されていない。Configuration Managerでアプリプロジェクトの**Deploy**を有効にし、ソリューション内のアプリプロジェクトに`<Deploy />`があることを確認する。設定変更後はソリューションを再読み込みする。

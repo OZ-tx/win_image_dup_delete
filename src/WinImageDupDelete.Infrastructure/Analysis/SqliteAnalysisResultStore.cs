@@ -202,10 +202,11 @@ public sealed class SqliteAnalysisResultStore : IAnalysisResultStore
         transaction.Commit();
     }
 
-    public int RemoveMissingUnderRoot(string rootPath, IReadOnlyCollection<string> currentPaths)
+    public int RemoveMissingUnderRoot(string rootPath, IReadOnlyCollection<string> currentPaths, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rootPath);
         ArgumentNullException.ThrowIfNull(currentPaths);
+        cancellationToken.ThrowIfCancellationRequested();
         var normalizedRoot = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
 
@@ -225,11 +226,13 @@ public sealed class SqliteAnalysisResultStore : IAnalysisResultStore
             var pathParameter = insertPath.Parameters.Add("$path", SqliteType.Text);
             foreach (var path in currentPaths)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 pathParameter.Value = Path.GetFullPath(path);
                 insertPath.ExecuteNonQuery();
             }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         using var deleteCommand = connection.CreateCommand();
         deleteCommand.Transaction = transaction;
         deleteCommand.CommandText = """
@@ -240,6 +243,7 @@ public sealed class SqliteAnalysisResultStore : IAnalysisResultStore
         deleteCommand.Parameters.AddWithValue("$root", normalizedRoot);
         deleteCommand.Parameters.AddWithValue("$prefix", rootPrefix);
         var removedCount = deleteCommand.ExecuteNonQuery();
+        cancellationToken.ThrowIfCancellationRequested();
         transaction.Commit();
         return removedCount;
     }

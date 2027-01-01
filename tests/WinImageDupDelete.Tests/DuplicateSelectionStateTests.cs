@@ -60,6 +60,25 @@ public sealed class DuplicateSelectionStateTests
     }
 
     [Fact]
+    public void LargeGroupAndOverlapsRemainSafeAcrossSelectionAndDeselection()
+    {
+        var paths = Enumerable.Range(0, 10000).Select(index => $"file-{index}").ToArray();
+        var state = CreateState([Exact(paths)], [Similar(paths[0], paths[1], "other")]);
+
+        foreach (var path in paths.SkipLast(1))
+        {
+            Assert.True(state.TryToggleSelection(path));
+        }
+        Assert.False(state.TryToggleSelection(paths[^1]));
+        Assert.False(state.TryToggleSelection("other"));
+        Assert.True(state.TryToggleSelection(paths[0]));
+        Assert.True(state.TryToggleSelection("other"));
+        Assert.False(state.TryToggleSelection(paths[0]));
+        Assert.True(state.TryToggleSelection(paths[^1]));
+        Assert.Equal(10000, state.GetSelectedFiles().Count);
+    }
+
+    [Fact]
     public void SelectionAcrossGroups_ProtectsGroupsNotCurrentlyDisplayed()
     {
         var groups = Enumerable.Range(0, 6)

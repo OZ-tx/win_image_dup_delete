@@ -12,7 +12,7 @@ public interface IAnalysisResultStore
 
     void UpsertRange(IReadOnlyCollection<AnalyzedFileRecord> records);
 
-    int RemoveMissingUnderRoot(string rootPath, IReadOnlyCollection<string> currentPaths);
+    int RemoveMissingUnderRoot(string rootPath, IReadOnlyCollection<string> currentPaths, CancellationToken cancellationToken = default);
 
     int DeleteAll();
 }

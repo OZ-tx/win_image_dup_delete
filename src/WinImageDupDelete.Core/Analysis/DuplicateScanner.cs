@@ -1,22 +1,24 @@
 using System.Collections.Concurrent;
 using System.Security;
 using System.Security.Cryptography;
+using WinImageDupDelete.Core.Configuration;
 
 namespace WinImageDupDelete.Core.Analysis;
 
 public sealed class DuplicateScanner
 {
-    private const int HashConcurrencyLimit = 4;
-    private const int BufferSize = 128 * 1024;
     private const int AnalysisMethodVersion = 1;
 
     public async Task<DuplicateScanResult> ScanAsync(
         string rootPath,
         IProgress<DuplicateScanProgress>? progress = null,
         CancellationToken cancellationToken = default,
-        IAnalysisResultStore? resultStore = null)
+        IAnalysisResultStore? resultStore = null,
+        ScanResourceLimits? resourceLimits = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rootPath);
+        resourceLimits ??= MemoryLimitPolicy.CreateScanLimits(long.MaxValue, Environment.ProcessorCount);
+        resourceLimits.Validate();
 
         var fullRootPath = Path.GetFullPath(rootPath);
         if (!Directory.Exists(fullRootPath))
@@ -148,7 +150,7 @@ public sealed class DuplicateScanner
             new ParallelOptions
             {
                 CancellationToken = cancellationToken,
-                MaxDegreeOfParallelism = Math.Min(HashConcurrencyLimit, Math.Max(1, Environment.ProcessorCount))
+                MaxDegreeOfParallelism = resourceLimits.HashConcurrency
             },
             async (filePath, token) =>
             {
@@ -163,7 +165,7 @@ public sealed class DuplicateScanner
 
                     var lastModifiedUtc = new DateTimeOffset(fileInfo.LastWriteTimeUtc, TimeSpan.Zero);
                     var originalLength = fileInfo.Length;
-                    var hashedFile = await HashFileAsync(filePath, token).ConfigureAwait(false);
+                    var hashedFile = await HashFileAsync(filePath, resourceLimits.HashBufferBytes, token).ConfigureAwait(false);
                     fileInfo.Refresh();
                     if (!fileInfo.Exists || fileInfo.Length != originalLength ||
                         fileInfo.LastWriteTimeUtc != lastModifiedUtc.UtcDateTime || hashedFile.SizeBytes != originalLength)
@@ -236,7 +238,7 @@ public sealed class DuplicateScanner
             issues.OrderBy(issue => issue.Path, StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
-    private static async Task<DuplicateFile> HashFileAsync(string path, CancellationToken cancellationToken)
+    private static async Task<DuplicateFile> HashFileAsync(string path, int bufferSize, CancellationToken cancellationToken)
     {
         var fileInfo = new FileInfo(path);
         fileInfo.Refresh();
@@ -252,7 +254,7 @@ public sealed class DuplicateScanner
             FileMode.Open,
             FileAccess.Read,
             FileShare.Read,
-            BufferSize,
+            bufferSize,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
 
         if (stream.Length != originalLength)

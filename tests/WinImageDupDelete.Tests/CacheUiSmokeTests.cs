@@ -35,11 +35,13 @@ public sealed class CacheUiSmokeTests
         string token = Guid.NewGuid().ToString("N");
         string root = Path.Combine(Path.GetTempPath(), "WinImageDupDelete-CacheUi-" + token);
         string images = Path.Combine(root, "Images");
+        string backups = Path.Combine(root, "Backups");
         string marker = Path.Combine(Path.GetTempPath(), "WinImageDupDelete.CacheUiTest.marker");
         string pidPath = Path.Combine(root, "process.pid");
         string readyPath = Path.Combine(root, "runner.ready");
         string reportPath = Path.Combine(root, "result.txt");
         string dbPath = Path.Combine(root, "analysis.db");
+        string backupMarker = Path.Combine(backups, "ui-test-backup.db");
         string first = Path.Combine(images, "first.bmp");
         string second = Path.Combine(images, "second.bmp");
         string vertical = Path.Combine(root, "vertical.bmp");
@@ -48,8 +50,9 @@ public sealed class CacheUiSmokeTests
         FileStream? markerHandle = null;
         SafeFileHandle? rootHandle = null;
         SafeFileHandle? imagesHandle = null;
+        SafeFileHandle? backupsHandle = null;
         FileIdentity markerIdentity = default;
-        bool ownsRoot = false, ownsImages = false, ownsMarker = false, restoreBuild = false;
+        bool ownsRoot = false, ownsImages = false, ownsBackups = false, ownsMarker = false, restoreBuild = false;
         bool markerIdentityKnown = false, markerWritten = false;
         bool runStarted = false, appVerified = false;
         Process? app = null;
@@ -66,6 +69,9 @@ public sealed class CacheUiSmokeTests
             CreateOwnedDirectory(images);
             ownsImages = true;
             imagesHandle = OpenDirectory(images);
+            CreateOwnedDirectory(backups);
+            ownsBackups = true;
+            backupsHandle = OpenDirectory(backups);
             WriteBmp(vertical, vertical: true);
             File.Copy(vertical, first, overwrite: false);
             WriteBmp(second, vertical: false);
@@ -87,7 +93,7 @@ public sealed class CacheUiSmokeTests
 
             restoreBuild = true;
             Command build = Start(repo, "build", project, "--configuration", "Debug", "--no-restore",
-                "-p:CustomAfterMicrosoftCommonTargets=" + targets, "-p:PublishReadyToRun=false");
+                "-p:CustomAfterMicrosoftCommonTargets=" + targets, "-p:PublishReadyToRun=false", "-nodeReuse:false");
             processes.Add(build);
             await RequireSuccess(build, BuildTimeout, "Test-mode build");
             AssertNoApp();
@@ -157,7 +163,7 @@ public sealed class CacheUiSmokeTests
             bool active = processes.Any(command => !command.Process.HasExited)
                 || (appVerified && app is not null && !app.HasExited)
                 || (runStarted && !appVerified);
-            if (ownsRoot && rootHandle is null || ownsImages && imagesHandle is null)
+            if (ownsRoot && rootHandle is null || ownsImages && imagesHandle is null || ownsBackups && backupsHandle is null)
             {
                 active = true;
                 errors.Add("The owned directory could not be locked; artifacts were retained for safety.");
@@ -181,7 +187,7 @@ public sealed class CacheUiSmokeTests
                 markerHandle = null;
                 if (ownsRoot)
                 {
-                    foreach (string path in new[] { first, second, vertical, pidPath, readyPath, reportPath,
+                    foreach (string path in new[] { first, second, vertical, backupMarker, pidPath, readyPath, reportPath,
                         dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal" })
                     {
                         try { File.Delete(path); }
@@ -194,6 +200,13 @@ public sealed class CacheUiSmokeTests
                         try { Directory.Delete(images, recursive: false); }
                         catch (Exception ex) { errors.Add("Images directory cleanup failed: " + ex.Message); }
                     }
+                    backupsHandle?.Dispose();
+                    backupsHandle = null;
+                    if (ownsBackups)
+                    {
+                        try { Directory.Delete(backups, recursive: false); }
+                        catch (Exception ex) { errors.Add("Backups directory cleanup failed: " + ex.Message); }
+                    }
                     rootHandle?.Dispose();
                     rootHandle = null;
                     try { Directory.Delete(root, recursive: false); }
@@ -204,7 +217,7 @@ public sealed class CacheUiSmokeTests
                     try
                     {
                         Command normal = Start(repo, "build", project, "--configuration", "Debug", "--no-restore",
-                            "-p:PublishReadyToRun=false");
+                            "-p:PublishReadyToRun=false", "-nodeReuse:false");
                         processes.Add(normal);
                         await RequireSuccess(normal, BuildTimeout, "Normal Debug build");
                     }
@@ -213,6 +226,7 @@ public sealed class CacheUiSmokeTests
             }
             markerHandle?.Dispose();
             imagesHandle?.Dispose();
+            backupsHandle?.Dispose();
             rootHandle?.Dispose();
             app?.Dispose();
             foreach (Command command in processes)
@@ -221,7 +235,7 @@ public sealed class CacheUiSmokeTests
         Assert.True(errors.Count == 0, string.Join(Environment.NewLine + Environment.NewLine, errors));
     }
 
-    private static string FindRepository()
+    internal static string FindRepository()
     {
         foreach (string start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
             for (DirectoryInfo? dir = new(start); dir is not null; dir = dir.Parent)

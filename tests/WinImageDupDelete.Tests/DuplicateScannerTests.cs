@@ -1,11 +1,36 @@
 using System.Security.Cryptography;
 using WinImageDupDelete.Core.Analysis;
+using WinImageDupDelete.Core.Configuration;
 using WinImageDupDelete.Infrastructure.Analysis;
 
 namespace WinImageDupDelete.Tests;
 
 public sealed class DuplicateScannerTests
 {
+    [Fact]
+    public async Task ScanAsync_LowMemoryBudgetPreservesDuplicateResults()
+    {
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            File.WriteAllBytes(Path.Combine(root, "a.jpg"), [1, 2, 3]);
+            File.WriteAllBytes(Path.Combine(root, "b.jpg"), [1, 2, 3]);
+            File.WriteAllBytes(Path.Combine(root, "c.jpg"), [4, 5, 6]);
+            var scanner = new DuplicateScanner();
+            var low = await scanner.ScanAsync(root, resourceLimits: MemoryLimitPolicy.CreateScanLimits(1, 8));
+            var high = await scanner.ScanAsync(root, resourceLimits: MemoryLimitPolicy.CreateScanLimits(1024L * 1024 * 1024, 8));
+            Assert.Equal(high.HashedFileCount, low.HashedFileCount);
+            Assert.Equal(Assert.Single(high.Groups).Sha256, Assert.Single(low.Groups).Sha256);
+            Assert.Equal(high.Groups[0].Files.Select(file => file.Path), low.Groups[0].Files.Select(file => file.Path));
+            Assert.Empty(low.Issues);
+            Assert.Empty(high.Issues);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task ScanAsync_GroupsFilesWithIdenticalBytesRecursively()
     {

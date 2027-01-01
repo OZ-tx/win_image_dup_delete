@@ -80,11 +80,15 @@ public sealed class DuplicateSelectionState
 
         if (_selectedPaths.Remove(path))
         {
+            foreach (var group in groups)
+            {
+                group.SelectedCount--;
+            }
             return true;
         }
 
         var blocked = groups.Where(group => !DuplicateSelectionPolicy.LeavesAtLeastOneFile(
-                group.Paths.Length, group.Paths.Count(member => _selectedPaths.Contains(member)) + 1))
+                group.Paths.Length, group.SelectedCount + 1))
             .Select(group => group.Reference)
             .ToArray();
         if (blocked.Length > 0)
@@ -94,6 +98,10 @@ public sealed class DuplicateSelectionState
         }
 
         _selectedPaths.Add(path);
+        foreach (var group in groups)
+        {
+            group.SelectedCount++;
+        }
         return true;
     }
 
@@ -146,5 +154,10 @@ public sealed class DuplicateSelectionState
         }
     }
 
-    private sealed record SelectionGroup(string[] Paths, BlockingSelectionGroup Reference);
+    private sealed class SelectionGroup(string[] paths, BlockingSelectionGroup reference)
+    {
+        public string[] Paths { get; } = paths;
+        public BlockingSelectionGroup Reference { get; } = reference;
+        public int SelectedCount { get; set; }
+    }
 }

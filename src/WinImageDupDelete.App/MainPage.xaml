@@ -38,6 +38,7 @@
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
                         <Button x:Name="SimilaritySettingsButton" Click="SimilaritySettingsButton_Click" Content="類似画像設定..." />
+                        <Button x:Name="AutoSelectionSettingsButton" Click="AutoSelectionSettingsButton_Click" Content="自動選択設定..." />
                         <Button x:Name="OptionsButton" Click="OptionsButton_Click" Content="オプション..." />
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
@@ -53,6 +54,8 @@
             <Border BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="16">
                 <StackPanel Spacing="12">
                     <TextBlock FontSize="20" FontWeight="SemiBold" Text="2. 削除対象選択" />
+                    <Button x:Name="AutoSelectButton" Click="AutoSelectButton_Click" Content="削除候補を自動選択..." IsEnabled="False" HorizontalAlignment="Left" />
+                    <TextBlock x:Name="AutoSelectionSettingsSummaryText" TextWrapping="Wrap" />
                     <TextBlock x:Name="DuplicateGroupsHeading" FontWeight="SemiBold" Text="完全一致" />
                     <TextBlock x:Name="NoDuplicateResultsText" Text="完全一致した画像はありません。" />
                     <ScrollViewer x:Name="DuplicateResultsScroll" Height="380" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="完全一致グループ" Visibility="Collapsed">
@@ -80,17 +83,10 @@
                 </StackPanel>
             </Border>
 
-            <Expander x:Name="IssuesExpander" Header="スキャン・整理時のエラー">
+            <Expander x:Name="IssuesExpander" Header="スキャン・自動選択・整理時のエラー">
                 <ItemsControl x:Name="IssuesList" />
             </Expander>
 
-            <Expander Header="分析情報">
-                <StackPanel Spacing="4">
-                    <TextBlock x:Name="DatabasePathText" TextWrapping="Wrap" />
-                    <Button x:Name="ClearAnalysisCacheButton" Click="ClearAnalysisCacheButton_Click" Content="分析キャッシュをすべて消去" HorizontalAlignment="Left" IsEnabled="False" />
-                    <TextBlock x:Name="MemoryLimitStatusText" TextWrapping="Wrap" />
-                </StackPanel>
-            </Expander>
         </StackPanel>
     </ScrollViewer>
 </Page>

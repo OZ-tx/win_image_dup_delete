@@ -1,11 +1,68 @@
 using System.Security.Cryptography;
 using WinImageDupDelete.Core.Analysis;
+using WinImageDupDelete.Core.Configuration;
 using WinImageDupDelete.Infrastructure.Analysis;
 
 namespace WinImageDupDelete.Tests;
 
 public sealed class SimilarImageScannerTests
 {
+    [Fact]
+    public async Task ScanAsync_RespectsLowMemoryBatchAndConcurrencyWithoutChangingResults()
+    {
+        var root = CreateTemporaryDirectory();
+        var paths = Enumerable.Range(0, 3).Select(index => Path.Combine(root, $"{index}.jpg")).ToArray();
+        foreach (var (path, index) in paths.Select((path, index) => (path, index)))
+        {
+            File.WriteAllBytes(path, [(byte)index]);
+        }
+        var active = 0;
+        var maximumActive = 0;
+        var sync = new object();
+        async Task<byte[]> Decode(string path, CancellationToken token)
+        {
+            var current = Interlocked.Increment(ref active);
+            lock (sync)
+            {
+                maximumActive = Math.Max(maximumActive, current);
+            }
+            try
+            {
+                await Task.Yield();
+                token.ThrowIfCancellationRequested();
+                return CreateHalfBlackHalfWhiteImage(16);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref active);
+            }
+        }
+
+        try
+        {
+            var lowComputer = new RecordingHashComputer();
+            var low = await new SimilarImageScanner().ScanAsync(paths, 84, Decode, hashComputer: lowComputer,
+                resourceLimits: MemoryLimitPolicy.CreateScanLimits(1, 8));
+            Assert.Equal(1, maximumActive);
+            Assert.Equal(3, lowComputer.CallCount);
+            Assert.Equal(1, lowComputer.LastBatchSize);
+            var highComputer = new RecordingHashComputer();
+            var high = await new SimilarImageScanner().ScanAsync(paths, 84, Decode, hashComputer: highComputer,
+                resourceLimits: MemoryLimitPolicy.CreateScanLimits(1024L * 1024 * 1024, 8));
+            Assert.Equal(1, highComputer.CallCount);
+            Assert.Equal(3, highComputer.LastBatchSize);
+            Assert.Equal(low.AnalyzedImages, high.AnalyzedImages);
+            Assert.Equal(low.Groups.SelectMany(group => group.Files).Select(match => match.File.Path),
+                high.Groups.SelectMany(group => group.Files).Select(match => match.File.Path));
+            Assert.Empty(low.Issues);
+            Assert.Empty(high.Issues);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public void Compute_ReturnsSameHashForIdenticalPixels()
     {

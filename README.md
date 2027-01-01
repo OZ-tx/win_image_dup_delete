@@ -24,26 +24,27 @@ DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索を実�
 
 ### Phase 3：DBキャッシュと再実行の高速化（基本機能実装済み）
 
-保存済みデータの内容検証とpHash再利用、正常完了したスキャン範囲の古い記録整理、分析キャッシュ全消去、DBスキーマ移行を実装。オプションでDBの自動バックアップを有効化し、取得間隔を日単位で設定できる。内容変更の見逃しを防ぐため、キャッシュ検証時はファイルを再読込してSHA-256を計算する。詳細は[仕様書](docs/specification.md)を参照。
+保存済みデータの内容検証とpHash再利用、正常完了したスキャン範囲の古い記録整理、分析キャッシュ全消去、DBスキーマ移行を実装。オプションで分析DBのパス確認・キャッシュ全消去・自動バックアップ設定ができる。内容変更の見逃しを防ぐため、キャッシュ検証時はファイルを再読込してSHA-256を計算する。詳細は[仕様書](docs/specification.md)を参照。
 
-### Phase 4：削除候補自動選択（未着手）
+### Phase 4：削除候補自動選択（実装済み）
 
-ファイルの更新日時、サイズ、解像度、フォルダー階層などの条件に基づき、削除候補を自動選択するアルゴリズムを検討・実装する。
+「自動選択設定」で、残す画像の優先条件を解像度・ファイルサイズ・更新日時・フォルダー階層から1～4項目選び、それぞれ高い／低い、新しい／古いなどの方向と優先順位を指定できる。設定は次回起動時も保持する。スキャン後に自動選択を実行すると既存のマークを維持して候補を追加し、重複する完全一致・類似グループすべてに少なくとも1ファイルを残す。取得できない情報があるグループは見送って通知する。自動選択では削除・移動せず、利用者が結果を確認・変更してから実行する。詳しい優先順位は[仕様書](docs/specification.md)を参照。
 
-### Phase 5：性能・メモリ制御（未着手）
+### Phase 5：性能・メモリ制御（基本機能実装済み）
 
-メモリ上限設定UIと上限に応じた並列度・バッファ制御を実装し、大量データで性能を測定する。
+オプションで分析時のメモリ目標を設定できる。搭載メモリの1～80%（初期値10%）またはMiBで指定し、目標に応じて並列数・バッファ・バッチを調整する。スキャン／自動選択中はプロセスの専有コミット量とシステムの空き物理メモリを監視し、目標到達・空き不足時に処理を中止する。これは厳密な物理メモリ上限ではなく、瞬間的な超過は起こりうる。対象と制限、合成データの測定結果は[仕様書](docs/specification.md)を参照。
 
 ## テスト方針
 
-仕様に対する詳細なテスト観点は[仕様書](docs/specification.md#11-検証方針)を参照。自動テストとビルドの実行方法は次の通り。
+テスト戦略、各テストの目的・確認内容、配置と実行方法は[テストガイド](docs/testing.md)を参照。仕様に対する検証方針は[仕様書](docs/specification.md#11-検証方針)に記載する。主な自動テストとビルドの実行方法は次の通り。
 
 ## 開発・検証
 
 - `global.json`で指定された.NET 11.0.101 SDK（`latestFeature`ロールフォワード）とWindows App SDK対応のWindows開発環境が必要。アプリは.NET 11、Core・Infrastructure・テストは.NET 10をターゲットとするため、テスト実行には.NET 10ランタイムも必要。
 - ソリューション全体のビルド：`dotnet build WinImageDupDelete.slnx`
 - テストとカバレッジ収集：`dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --collect:"XPlat Code Coverage"`
-- 実アプリのキャッシュ更新UIテスト：`$env:WIN_IMAGE_DUP_RUN_UI_TESTS='1'; dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "FullyQualifiedName~CacheUiSmokeTests"`。Windowsの対話デスクトップとMSIX開発環境が必要で、実行前にアプリを閉じる。通常のテスト実行ではスキップし、実行後は`Remove-Item Env:\WIN_IMAGE_DUP_RUN_UI_TESTS`で環境変数を解除する。
+- 実アプリのキャッシュ更新・自動選択UIテスト：`$env:WIN_IMAGE_DUP_RUN_UI_TESTS='1'; dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "FullyQualifiedName~CacheUiSmokeTests"`。Windowsの対話デスクトップとMSIX開発環境が必要で、実行前にアプリを閉じる。通常のテスト実行ではスキップし、実行後は`Remove-Item Env:\WIN_IMAGE_DUP_RUN_UI_TESTS`で環境変数を解除する。
+- 完全一致とpHashキャッシュの合成データ測定：`$env:WIN_IMAGE_DUP_RUN_PERF_TESTS='1'; dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "FullyQualifiedName~ScanPerformanceTests" --logger "console;verbosity=detailed"`。一時領域に合成ファイル5,000件を作り、通常のテストではスキップする。実行後は`Remove-Item Env:\WIN_IMAGE_DUP_RUN_PERF_TESTS`で環境変数を解除する。
 - 書式検証：`dotnet format WinImageDupDelete.slnx --verify-no-changes --no-restore`
 - MSIXの生成・端末へのインストールには、開発者モードまたは信頼済み証明書による署名が必要。
 - Visual StudioでのMSIXデバッグ設定と構成不整合の対処は[開発ガイド](docs/development.md)を参照。開発ガイドには.NET 10時点の記述が残るため、現行のターゲットは上記を参照する。
@@ -61,3 +62,4 @@ DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索を実�
 
 - [詳細仕様・ロードマップ](docs/specification.md)
 - [開発環境とVisual Studioデバッグ手順](docs/development.md)
+- [テストガイド](docs/testing.md)

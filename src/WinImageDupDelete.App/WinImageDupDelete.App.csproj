@@ -11,9 +11,7 @@
 
 		<ApplicationManifest>app.manifest</ApplicationManifest>
 
-		<ApplicationIcon Condition="Exists('Assets\AppIcon.ico')">
-			Assets\AppIcon.ico
-		</ApplicationIcon>
+		<ApplicationIcon Condition="Exists('Assets\AppIcon.ico')">Assets\AppIcon.ico</ApplicationIcon>
 
 		<!-- Supported architectures -->
 		<Platforms>AnyCPU;x86;x64;ARM64</Platforms>
