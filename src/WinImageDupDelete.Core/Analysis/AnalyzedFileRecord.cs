@@ -6,4 +6,5 @@ public sealed record AnalyzedFileRecord(
     DateTimeOffset LastModifiedUtc,
     string? Sha256,
     int AnalysisMethodVersion,
-    DateTimeOffset AnalyzedAtUtc);
+    DateTimeOffset AnalyzedAtUtc,
+    ulong? PerceptualHash = null);

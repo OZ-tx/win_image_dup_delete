@@ -5,6 +5,23 @@ namespace WinImageDupDelete.App;
 
 internal static class ImagePixelDecoder
 {
+    public static async Task<(uint Width, uint Height)> ReadDimensionsAsync(string path, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var file = await StorageFile.GetFileFromPathAsync(path);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var stream = await file.OpenAsync(FileAccessMode.Read);
+        cancellationToken.ThrowIfCancellationRequested();
+        var decoder = await BitmapDecoder.CreateAsync(stream);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (decoder.PixelWidth == 0 || decoder.PixelHeight == 0)
+        {
+            throw new IOException("画像の解像度が不正です。");
+        }
+
+        return (decoder.PixelWidth, decoder.PixelHeight);
+    }
+
     public static async Task<byte[]> Decode32By32RgbaAsync(string path, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

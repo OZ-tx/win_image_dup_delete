@@ -1,20 +1,24 @@
 using System.Collections.Concurrent;
 using System.Security;
 using System.Security.Cryptography;
+using WinImageDupDelete.Core.Configuration;
 
 namespace WinImageDupDelete.Core.Analysis;
 
 public sealed class DuplicateScanner
 {
-    private const int HashConcurrencyLimit = 4;
-    private const int BufferSize = 128 * 1024;
+    private const int AnalysisMethodVersion = 1;
 
     public async Task<DuplicateScanResult> ScanAsync(
         string rootPath,
         IProgress<DuplicateScanProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IAnalysisResultStore? resultStore = null,
+        ScanResourceLimits? resourceLimits = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rootPath);
+        resourceLimits ??= MemoryLimitPolicy.CreateScanLimits(long.MaxValue, Environment.ProcessorCount);
+        resourceLimits.Validate();
 
         var fullRootPath = Path.GetFullPath(rootPath);
         if (!Directory.Exists(fullRootPath))
@@ -122,30 +126,72 @@ public sealed class DuplicateScanner
             .Where(paths => paths.Count > 1)
             .SelectMany(paths => paths)
             .ToArray();
+        var candidatePaths = new HashSet<string>(candidateFiles, StringComparer.OrdinalIgnoreCase);
         var hashedFiles = new ConcurrentBag<DuplicateFile>();
+        var updatedCacheRecords = new ConcurrentBag<AnalyzedFileRecord>();
+        if (resultStore is not null)
+        {
+            progress?.Report(new DuplicateScanProgress("キャッシュを確認中", 0, 0, discoveredImageCount, candidateFiles.Length));
+        }
+        var cachedRecords = resultStore?.FindByPaths(imagePaths) ?? new Dictionary<string, AnalyzedFileRecord>(StringComparer.OrdinalIgnoreCase);
+        var filesToHash = imagePaths.Where(path => candidatePaths.Contains(path) || cachedRecords.ContainsKey(path)).ToArray();
+        var progressLock = new object();
         var completed = 0;
         var successfulHashes = 0;
         progress?.Report(new DuplicateScanProgress(
             "ハッシュ計算中",
             0,
-            candidateFiles.Length,
+            filesToHash.Length,
             discoveredImageCount,
             candidateFiles.Length));
 
         await Parallel.ForEachAsync(
-            candidateFiles,
+            filesToHash,
             new ParallelOptions
             {
                 CancellationToken = cancellationToken,
-                MaxDegreeOfParallelism = Math.Min(HashConcurrencyLimit, Math.Max(1, Environment.ProcessorCount))
+                MaxDegreeOfParallelism = resourceLimits.HashConcurrency
             },
             async (filePath, token) =>
             {
                 try
                 {
-                    var hashedFile = await HashFileAsync(filePath, token).ConfigureAwait(false);
-                    hashedFiles.Add(hashedFile);
-                    Interlocked.Increment(ref successfulHashes);
+                    var fileInfo = new FileInfo(filePath);
+                    fileInfo.Refresh();
+                    if (!fileInfo.Exists)
+                    {
+                        throw new FileNotFoundException("ファイルが見つかりません。", filePath);
+                    }
+
+                    var lastModifiedUtc = new DateTimeOffset(fileInfo.LastWriteTimeUtc, TimeSpan.Zero);
+                    var originalLength = fileInfo.Length;
+                    var hashedFile = await HashFileAsync(filePath, resourceLimits.HashBufferBytes, token).ConfigureAwait(false);
+                    fileInfo.Refresh();
+                    if (!fileInfo.Exists || fileInfo.Length != originalLength ||
+                        fileInfo.LastWriteTimeUtc != lastModifiedUtc.UtcDateTime || hashedFile.SizeBytes != originalLength)
+                    {
+                        throw new IOException("分析中にファイルが変更されたため、結果を破棄しました。");
+                    }
+
+                    var unchanged = cachedRecords.TryGetValue(filePath, out var oldRecord) &&
+                        IsReusable(oldRecord, hashedFile.SizeBytes, lastModifiedUtc) &&
+                        string.Equals(oldRecord.Sha256, hashedFile.Sha256, StringComparison.OrdinalIgnoreCase);
+                    if (resultStore is not null && !unchanged)
+                    {
+                        updatedCacheRecords.Add(new AnalyzedFileRecord(
+                            filePath,
+                            hashedFile.SizeBytes,
+                            lastModifiedUtc,
+                            hashedFile.Sha256,
+                            AnalysisMethodVersion,
+                            DateTimeOffset.UtcNow));
+                    }
+
+                    if (candidatePaths.Contains(filePath))
+                    {
+                        hashedFiles.Add(hashedFile);
+                        Interlocked.Increment(ref successfulHashes);
+                    }
                 }
                 catch (Exception exception) when (IsFileSystemException(exception) || exception is CryptographicException)
                 {
@@ -153,15 +199,25 @@ public sealed class DuplicateScanner
                 }
                 finally
                 {
-                    var completedCount = Interlocked.Increment(ref completed);
-                    progress?.Report(new DuplicateScanProgress(
-                        "ハッシュ計算中",
-                        completedCount,
-                        candidateFiles.Length,
-                        discoveredImageCount,
-                        candidateFiles.Length));
+                    lock (progressLock)
+                    {
+                        completed++;
+                        progress?.Report(new DuplicateScanProgress(
+                            "ハッシュ計算中",
+                            completed,
+                            filesToHash.Length,
+                            discoveredImageCount,
+                            candidateFiles.Length));
+                    }
                 }
             }).ConfigureAwait(false);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (resultStore is not null && !updatedCacheRecords.IsEmpty)
+        {
+            progress?.Report(new DuplicateScanProgress("キャッシュを保存中", 0, 0, discoveredImageCount, candidateFiles.Length));
+            resultStore.UpsertRange(updatedCacheRecords.ToArray());
+        }
 
         var groups = hashedFiles
             .GroupBy(file => file.Sha256, StringComparer.OrdinalIgnoreCase)
@@ -182,7 +238,7 @@ public sealed class DuplicateScanner
             issues.OrderBy(issue => issue.Path, StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
-    private static async Task<DuplicateFile> HashFileAsync(string path, CancellationToken cancellationToken)
+    private static async Task<DuplicateFile> HashFileAsync(string path, int bufferSize, CancellationToken cancellationToken)
     {
         var fileInfo = new FileInfo(path);
         fileInfo.Refresh();
@@ -198,7 +254,7 @@ public sealed class DuplicateScanner
             FileMode.Open,
             FileAccess.Read,
             FileShare.Read,
-            BufferSize,
+            bufferSize,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
 
         if (stream.Length != originalLength)
@@ -214,6 +270,13 @@ public sealed class DuplicateScanner
         }
 
         return new DuplicateFile(path, originalLength, Convert.ToHexString(hash));
+    }
+
+    private static bool IsReusable(AnalyzedFileRecord record, long fileSize, DateTimeOffset lastModifiedUtc)
+    {
+        return record.AnalysisMethodVersion == AnalysisMethodVersion &&
+            record.FileSize == fileSize &&
+            record.LastModifiedUtc.UtcDateTime.Ticks == lastModifiedUtc.UtcDateTime.Ticks;
     }
 
     private static bool IsFileSystemException(Exception exception)

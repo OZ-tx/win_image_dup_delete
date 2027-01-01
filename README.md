@@ -2,7 +2,7 @@
 
 ## 概要
 
-Windowsネイティブアプリとして、指定フォルダー内の画像ファイルを分析し、重複候補を利用者が確認して安全に整理する。完全一致検出に加え、CPUまたはCUDA対応NVIDIA GPUを使った類似画像候補の検出も任意で利用できる。分析結果DBによる再実行の高速化は後続フェーズで追加する。
+Windowsネイティブアプリとして、指定フォルダー内の画像ファイルを分析し、重複候補を利用者が確認して安全に整理する。完全一致検出に加え、CPUまたはCUDA対応NVIDIA GPUを使った類似画像候補の検出も任意で利用できる。SQLiteの分析結果DBを使い、内容が変わっていない画像のpHashを再利用する。
 
 ## 仕様
 
@@ -12,42 +12,49 @@ Windowsネイティブアプリとして、指定フォルダー内の画像フ�
 
 ### Phase 0：基盤と設計（実装済み）
 
-WinUI 3 / C# / .NET 10 / MSIX、SQLite基盤、レイヤー分離、画像形式の選別、メモリ方針を整備。Developer Mode有効化後のMSIX起動を確認済み。
+WinUI 3 / C# / MSIX、SQLite基盤、レイヤー分離、画像形式の選別、メモリ方針を整備。当初は.NET 10を採用し、現在は全プロジェクトで.NET 11をターゲットとする。Developer Mode有効化後のMSIX起動を確認済み。
 
 ### Phase 1：完全一致MVP（実装済み）
 
-再帰スキャン、サイズ絞り込みとSHA-256、最大4並列処理、安全なファイル整理、サムネイル比較と選択UIを実装。アプリビルドと36件の自動テストが成功。詳細と確認状況は[仕様書](docs/specification.md)を参照。
+再帰スキャン、サイズ絞り込みとSHA-256、最大4並列処理、安全なファイル整理、サムネイル比較と選択UIを実装。自動テストを整備。詳細と確認状況は[仕様書](docs/specification.md)を参照。
 
 ### Phase 2：類似画像判定（オプション、実装済み）
 
-DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索に加え、CPUモードでは設定画面からORB/Visual Vocabularyによるトリミング候補検索とSSIM詳細比較を個別に有効化できます。100%しきい値はpHash一致を表し、追加の類似解析は実行しません。ビルド・機能テストの状況は[仕様書](docs/specification.md)を参照。
+DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索を実装。しきい値が100%未満の場合、pHash候補にCPUでエッジ構造検証を適用し、CPUモードではORB/Visual Vocabularyによるトリミング候補検索とSSIM詳細比較を個別に有効化できる。エッジ・SSIM用の特徴は、メモリ目標に応じた容量内でスキャン中に再利用する。100%ではCPU pHashフォールバックとCPU詳細分析を省略し、CUDA利用時はpHash一致候補を表示する。100%かつCUDA無効・利用不可時は完全一致のみを扱う。詳細は[仕様書](docs/specification.md)を参照。
 
-### Phase 3：DBキャッシュと再実行の高速化（未着手）
+### Phase 3：DBキャッシュと再実行の高速化（基本機能実装済み）
 
-未変更ファイルの分析結果再利用、変更追跡、キャッシュ再構築・削除を実装する。
+保存済みデータの内容検証とpHash再利用、正常完了したスキャン範囲の古い記録整理、分析キャッシュ全消去、DBスキーマ移行を実装。オプションで分析DBのパス確認・キャッシュ全消去・自動バックアップ設定ができる。内容変更の見逃しを防ぐため、キャッシュ検証時はファイルを再読込してSHA-256を計算する。詳細は[仕様書](docs/specification.md)を参照。
 
-### Phase 4：性能・メモリ制御（未着手）
+### Phase 4：削除候補自動選択（実装済み）
 
-メモリ上限設定UIと上限に応じた並列度・バッファ制御を実装し、大量データで性能を測定する。
+「自動選択設定」で、残す画像の優先条件を解像度・ファイルサイズ・更新日時・フォルダー階層から1～4項目選び、それぞれ高い／低い、新しい／古いなどの方向と優先順位を指定できる。設定は次回起動時も保持する。スキャン後に自動選択を実行すると既存のマークを維持して候補を追加し、重複する完全一致・類似グループすべてに少なくとも1ファイルを残す。取得できない情報があるグループは見送って通知する。自動選択では削除・移動せず、利用者が結果を確認・変更してから実行する。詳しい優先順位は[仕様書](docs/specification.md)を参照。
+
+### Phase 5：性能・メモリ制御（基本機能実装済み）
+
+オプションで分析時のメモリ目標を設定できる。搭載メモリの1～80%（初期値10%）またはMiBで指定し、目標に応じて並列数・バッファ・バッチを調整する。スキャン／自動選択中はプロセスの専有コミット量とシステムの空き物理メモリを監視し、目標到達・空き不足時に処理を中止する。これは厳密な物理メモリ上限ではなく、瞬間的な超過は起こりうる。対象と制限、合成データの測定結果は[仕様書](docs/specification.md)を参照。
 
 ## テスト方針
 
-仕様に対する詳細なテスト観点は[仕様書](docs/specification.md#11-検証方針)を参照。自動テストとビルドの実行方法は次の通り。
+テスト戦略、各テストの目的・確認内容、配置と実行方法は[テストガイド](docs/testing.md)を参照。仕様に対する検証方針は[仕様書](docs/specification.md#11-検証方針)に記載する。主な自動テストとビルドの実行方法は次の通り。
 
 ## 開発・検証
 
-- .NET 10 SDKとWindows App SDK対応のWindows開発環境が必要。
+- `global.json`で指定された.NET 11.0.101 SDK（`latestFeature`ロールフォワード）とWindows App SDK対応のWindows開発環境が必要。アプリ、Core、Infrastructure、テストはすべて.NET 11を対象とする。
 - ソリューション全体のビルド：`dotnet build WinImageDupDelete.slnx`
 - テストとカバレッジ収集：`dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --collect:"XPlat Code Coverage"`
+- 実アプリのUI統合テスト：`$env:WIN_IMAGE_DUP_RUN_UI_TESTS='1'; dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "FullyQualifiedName~CacheUiSmokeTests"`。Windowsの対話デスクトップとMSIX開発環境が必要で、実行前にアプリを閉じる。通常のテスト実行ではスキップし、実行後は`Remove-Item Env:\WIN_IMAGE_DUP_RUN_UI_TESTS`で環境変数を解除する。
+- 完全一致とpHashキャッシュの合成データ測定：`$env:WIN_IMAGE_DUP_RUN_PERF_TESTS='1'; dotnet test tests\WinImageDupDelete.Tests\WinImageDupDelete.Tests.csproj --filter "FullyQualifiedName~ScanPerformanceTests" --logger "console;verbosity=detailed"`。一時領域に合成ファイル5,000件を作り、通常のテストではスキップする。実行後は`Remove-Item Env:\WIN_IMAGE_DUP_RUN_PERF_TESTS`で環境変数を解除する。
 - 書式検証：`dotnet format WinImageDupDelete.slnx --verify-no-changes --no-restore`
 - MSIXの生成・端末へのインストールには、開発者モードまたは信頼済み証明書による署名が必要。
 - Visual StudioでのMSIXデバッグ設定と構成不整合の対処は[開発ガイド](docs/development.md)を参照。
 
 ### GitHub Actions
 
-- `.github/workflows/ci.yml`は`main`を対象とするPull Requestの作成・更新時と、`main`へのpush時（Pull Requestのマージを含む）にWindows上のReleaseビルド、書式検証、xUnitテスト、Coberturaカバレッジartifactの生成を行う。cronや手動実行では起動しない。
-- CodeQLでC#コードを解析し、Pull Requestと`main`へのpush時にセキュリティ検査を実行する。
-- Pull Requestでは依存関係レビューを行い、中程度以上の既知脆弱性を含む依存更新を失敗として扱う。
+- `.github/workflows/ci.yml`は`main`向けPull Requestの作成・更新・再オープン時に、Windows上のReleaseビルド、書式検証、CUDA実機テストを除くxUnitテスト、Coberturaカバレッジartifactの生成を行う。CodeQLと依存関係レビューもPR時に実行する。PRのないブランチへのpushや`main`へのpushでは、このCIワークフローは起動しない。
+- `.github/workflows/publish.yml`は`main`へのpush時（通常はPRマージ後）にWindows x64向け単一EXEを発行し、Actions artifactとして保存するよう設定されている。
+- CI・CodeQL・発行workflowは`global.json`に基づいて.NET SDKをセットアップし、発行対象は`net11.0-windows10.0.17763.0`とする。変更後のGitHub Actions実行は要確認。
+- workflowでの回避策やチェックの実行結果など、GitHub Actionsのトラブルシューティングと未確認事項は[開発ガイド](docs/development.md)を参照。
 - リポジトリ設定でDependency graphとCode scanning/CodeQLを有効にする。Branch protectionまたはRulesetで`Build, test, and coverage`、`CodeQL analysis`、`Dependency review`をRequired status checksに指定する。
 - GitHub Actionsの`coverage-report` artifactからCobertura形式のレポートをダウンロードできる。PRコメントへの自動投稿やカバレッジ率の閾値は設定していない。
 
@@ -55,3 +62,4 @@ DCT知覚ハッシュのCUDA/GPUおよびCPU計算、Hamming距離検索に加�
 
 - [詳細仕様・ロードマップ](docs/specification.md)
 - [開発環境とVisual Studioデバッグ手順](docs/development.md)
+- [テストガイド](docs/testing.md)

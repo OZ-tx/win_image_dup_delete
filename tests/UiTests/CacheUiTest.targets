@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'WinImageDupDelete.App' and '$(Configuration)' == 'Debug'">
+	<DefineConstants>$(DefineConstants);CACHE_UI_TEST</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'WinImageDupDelete.App' and '$(Configuration)' == 'Debug'">
+	<Compile Include="$(MSBuildThisFileDirectory)CacheUiTestFixture.cs" Link="CacheUiTestFixture.cs" />
+	  <Compile Include="$(MSBuildThisFileDirectory)..\WinImageDupDelete.Tests\CacheUiTestGuard.cs" Link="CacheUiTestGuard.cs" />
+  </ItemGroup>
+</Project>
