@@ -10,6 +10,7 @@ public sealed class SimilarImageScanner
     private const int AnalysisConcurrencyLimit = 2;
     private const int ImageBatchSize = 32;
     private const int BufferSize = 128 * 1024;
+    private const int AnalysisMethodVersion = 1;
 
     public async Task<SimilarImageScanResult> ScanAsync(
         IReadOnlyList<string> imagePaths,
@@ -17,7 +18,8 @@ public sealed class SimilarImageScanner
         Func<string, CancellationToken, Task<byte[]>> decodePixelsAsync,
         IProgress<SimilarImageScanProgress>? progress = null,
         CancellationToken cancellationToken = default,
-        IPerceptualHashComputer? hashComputer = null)
+        IPerceptualHashComputer? hashComputer = null,
+        IAnalysisResultStore? resultStore = null)
     {
         ArgumentNullException.ThrowIfNull(imagePaths);
         ArgumentNullException.ThrowIfNull(decodePixelsAsync);
@@ -33,6 +35,8 @@ public sealed class SimilarImageScanner
         {
             cancellationToken.ThrowIfCancellationRequested();
             var batchLength = Math.Min(ImageBatchSize, imagePaths.Count - batchStart);
+            var batchPaths = imagePaths.Skip(batchStart).Take(batchLength).ToArray();
+            var cachedRecords = resultStore?.FindByPaths(batchPaths) ?? new Dictionary<string, AnalyzedFileRecord>(StringComparer.OrdinalIgnoreCase);
             var decoded = new DecodedSimilarImage?[batchLength];
             await Parallel.ForEachAsync(
                 Enumerable.Range(0, batchLength),
@@ -46,7 +50,8 @@ public sealed class SimilarImageScanner
                     var path = imagePaths[batchStart + batchIndex];
                     try
                     {
-                        decoded[batchIndex] = await AnalyzeFileAsync(path, decodePixelsAsync, token).ConfigureAwait(false);
+                        cachedRecords.TryGetValue(path, out var cachedRecord);
+                        decoded[batchIndex] = await AnalyzeFileAsync(path, decodePixelsAsync, cachedRecord, token).ConfigureAwait(false);
                     }
                     catch (Exception exception) when (
                         IsFileSystemException(exception) ||
@@ -57,17 +62,37 @@ public sealed class SimilarImageScanner
                 }).ConfigureAwait(false);
 
             var successful = decoded.Where(image => image is not null).Select(image => image!).ToArray();
-            var hashes = computer.ComputeHashes(successful.Select(image => image.Pixels).ToArray(), cancellationToken);
-            if (hashes.Length != successful.Length)
+            var hashCandidates = successful.Where(image => image.CachedPerceptualHash is null).ToArray();
+            var hashes = hashCandidates.Length == 0
+                ? []
+                : computer.ComputeHashes(hashCandidates.Select(image => image.Pixels!).ToArray(), cancellationToken);
+            if (hashes.Length != hashCandidates.Length)
             {
                 throw new InvalidOperationException("The perceptual hash backend returned an unexpected number of hashes.");
             }
 
-            for (var index = 0; index < successful.Length; index++)
+            var hashesByPath = hashCandidates
+                .Select((image, index) => (image.File.Path, Hash: hashes[index]))
+                .ToDictionary(item => item.Path, item => item.Hash, StringComparer.OrdinalIgnoreCase);
+            var updatedCacheRecords = new List<AnalyzedFileRecord>(successful.Length);
+            foreach (var image in successful)
             {
-                files.Add(new AnalyzedSimilarImage(successful[index].File, hashes[index]));
+                var perceptualHash = image.CachedPerceptualHash ?? hashesByPath[image.File.Path];
+                files.Add(new AnalyzedSimilarImage(image.File, perceptualHash));
+                if (image.Pixels is not null)
+                {
+                    updatedCacheRecords.Add(new AnalyzedFileRecord(
+                        image.File.Path,
+                        image.File.SizeBytes,
+                        image.LastModifiedUtc,
+                        image.File.Sha256,
+                        AnalysisMethodVersion,
+                        DateTimeOffset.UtcNow,
+                        perceptualHash));
+                }
             }
 
+            resultStore?.UpsertRange(updatedCacheRecords);
             completed += batchLength;
             progress?.Report(new SimilarImageScanProgress(completed, imagePaths.Count, "類似画像を分析中"));
         }
@@ -84,6 +109,7 @@ public sealed class SimilarImageScanner
     private static async Task<DecodedSimilarImage> AnalyzeFileAsync(
         string path,
         Func<string, CancellationToken, Task<byte[]>> decodePixelsAsync,
+        AnalyzedFileRecord? cachedRecord,
         CancellationToken cancellationToken)
     {
         var fileInfo = new FileInfo(path);
@@ -95,14 +121,11 @@ public sealed class SimilarImageScanner
 
         var originalLength = fileInfo.Length;
         var originalLastWriteTimeUtc = fileInfo.LastWriteTimeUtc;
-        var pixels = await decodePixelsAsync(path, cancellationToken).ConfigureAwait(false);
-        if (pixels.Length != 32 * 32 * 4)
-        {
-            throw new ArgumentException("デコーダーは32×32のRGBAピクセルを返す必要があります。", nameof(decodePixelsAsync));
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-
+        var lastModifiedUtc = new DateTimeOffset(originalLastWriteTimeUtc, TimeSpan.Zero);
+        var cacheIsReusable = cachedRecord is not null &&
+            cachedRecord.AnalysisMethodVersion == AnalysisMethodVersion &&
+            cachedRecord.FileSize == originalLength &&
+            cachedRecord.LastModifiedUtc.UtcDateTime.Ticks == lastModifiedUtc.UtcDateTime.Ticks;
         await using var stream = new FileStream(
             path,
             FileMode.Open,
@@ -110,16 +133,53 @@ public sealed class SimilarImageScanner
             FileShare.Read,
             BufferSize,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var sha256 = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        if (stream.Length != originalLength)
+        {
+            throw new IOException("分析の開始時にファイルサイズが変わりました。");
+        }
+
+        var hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        if (stream.Length != originalLength)
+        {
+            throw new IOException("分析中にファイルサイズが変わったため、類似判定結果を破棄しました。");
+        }
+
+        var sha256 = Convert.ToHexString(hash);
+        cacheIsReusable = cacheIsReusable &&
+            string.Equals(cachedRecord!.Sha256, sha256, StringComparison.OrdinalIgnoreCase);
+        if (cacheIsReusable && cachedRecord!.PerceptualHash is ulong cachedHash)
+        {
+            fileInfo.Refresh();
+            if (!fileInfo.Exists || fileInfo.Length != originalLength || fileInfo.LastWriteTimeUtc != originalLastWriteTimeUtc)
+            {
+                throw new IOException("キャッシュ確認中にファイルが変更されたため、類似判定結果を破棄しました。");
+            }
+
+            return new DecodedSimilarImage(
+                new DuplicateFile(path, originalLength, sha256),
+                null,
+                cachedHash,
+                lastModifiedUtc);
+        }
+
+        var pixels = await decodePixelsAsync(path, cancellationToken).ConfigureAwait(false);
+        if (pixels.Length != 32 * 32 * 4)
+        {
+            throw new ArgumentException("デコーダーは32×32のRGBAピクセルを返す必要があります。", nameof(decodePixelsAsync));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
         fileInfo.Refresh();
-        if (!fileInfo.Exists || fileInfo.Length != originalLength || fileInfo.LastWriteTimeUtc != originalLastWriteTimeUtc || stream.Length != originalLength)
+        if (!fileInfo.Exists || fileInfo.Length != originalLength || stream.Length != originalLength || fileInfo.LastWriteTimeUtc != originalLastWriteTimeUtc)
         {
             throw new IOException("分析中にファイルが変更されたため、類似判定結果を破棄しました。");
         }
 
         return new DecodedSimilarImage(
-            new DuplicateFile(path, originalLength, Convert.ToHexString(sha256)),
-            pixels);
+            new DuplicateFile(path, originalLength, sha256),
+            pixels,
+            cacheIsReusable ? cachedRecord!.PerceptualHash : null,
+            lastModifiedUtc);
     }
 
     private static IReadOnlyList<SimilarImageGroup> FindGroups(
@@ -194,7 +254,11 @@ public sealed class SimilarImageScanner
         return exception is IOException or UnauthorizedAccessException or SecurityException or ArgumentException;
     }
 
-    private sealed record DecodedSimilarImage(DuplicateFile File, byte[] Pixels);
+    private sealed record DecodedSimilarImage(
+        DuplicateFile File,
+        byte[]? Pixels,
+        ulong? CachedPerceptualHash,
+        DateTimeOffset LastModifiedUtc);
 
     private sealed class HammingBallTree
     {

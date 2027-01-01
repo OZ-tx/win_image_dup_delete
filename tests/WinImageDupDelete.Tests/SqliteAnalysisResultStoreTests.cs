@@ -39,4 +39,113 @@ public sealed class SqliteAnalysisResultStoreTests
             }
         }
     }
+
+    [Fact]
+    public void UpsertRangeAndFindByPaths_RoundTripUnsignedPerceptualHash()
+    {
+        using var directory = new TemporaryDirectory();
+        var store = new SqliteAnalysisResultStore(Path.Combine(directory.Path, "analysis.db"));
+        store.Initialize();
+        var now = DateTimeOffset.UtcNow;
+        var expected = new AnalyzedFileRecord(
+            Path.Combine(directory.Path, "image.png"),
+            128,
+            now,
+            "sha256",
+            1,
+            now,
+            ulong.MaxValue);
+
+        store.UpsertRange([expected]);
+
+        var actual = Assert.Single(store.FindByPaths([expected.Path]).Values);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void RemoveMissingUnderRoot_DeletesOnlyAbsentEntriesInsideSelectedRoot()
+    {
+        using var directory = new TemporaryDirectory();
+        var root = Path.Combine(directory.Path, "photos");
+        var existingPath = Path.Combine(root, "keep.jpg");
+        var missingPath = Path.Combine(root, "removed.jpg");
+        var outsidePath = Path.Combine(directory.Path, "outside.jpg");
+        var store = new SqliteAnalysisResultStore(Path.Combine(directory.Path, "analysis.db"));
+        store.Initialize();
+        var now = DateTimeOffset.UtcNow;
+        store.UpsertRange(new[] { existingPath, missingPath, outsidePath }
+            .Select(path => new AnalyzedFileRecord(path, 1, now, "sha", 1, now))
+            .ToArray());
+
+        var removed = store.RemoveMissingUnderRoot(root, [existingPath]);
+
+        Assert.Equal(1, removed);
+        Assert.NotNull(store.FindByPath(existingPath));
+        Assert.Null(store.FindByPath(missingPath));
+        Assert.NotNull(store.FindByPath(outsidePath));
+    }
+
+    [Fact]
+    public void DeleteAll_RemovesCachedRecords()
+    {
+        using var directory = new TemporaryDirectory();
+        var store = new SqliteAnalysisResultStore(Path.Combine(directory.Path, "analysis.db"));
+        store.Initialize();
+        var now = DateTimeOffset.UtcNow;
+        store.Upsert(new AnalyzedFileRecord(Path.Combine(directory.Path, "image.jpg"), 1, now, "sha", 1, now));
+
+        Assert.Equal(1, store.DeleteAll());
+        Assert.Empty(store.FindByPaths([Path.Combine(directory.Path, "image.jpg")]));
+    }
+
+    [Fact]
+    public void Initialize_MigratesVersionOneSchemaAndPreservesExistingRows()
+    {
+        using var directory = new TemporaryDirectory();
+        var databasePath = Path.Combine(directory.Path, "analysis.db");
+        var path = Path.Combine(directory.Path, "existing.png");
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = databasePath, Pooling = false }.ToString()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE AnalyzedFiles (
+                    Path TEXT NOT NULL PRIMARY KEY,
+                    FileSize INTEGER NOT NULL,
+                    LastModifiedUtcTicks INTEGER NOT NULL,
+                    Sha256 TEXT NULL,
+                    AnalysisMethodVersion INTEGER NOT NULL,
+                    AnalyzedAtUtcTicks INTEGER NOT NULL);
+                INSERT INTO AnalyzedFiles VALUES ($path, 5, 638712864000000000, 'old-sha', 1, 638712864000000000);
+                PRAGMA user_version = 1;
+                """;
+            command.Parameters.AddWithValue("$path", path);
+            command.ExecuteNonQuery();
+        }
+
+        var store = new SqliteAnalysisResultStore(databasePath);
+        store.Initialize();
+
+        var migrated = store.FindByPath(path);
+        Assert.NotNull(migrated);
+        Assert.Equal("old-sha", migrated!.Sha256);
+        Assert.Null(migrated.PerceptualHash);
+    }
+
+    private sealed class TemporaryDirectory : IDisposable
+    {
+        public TemporaryDirectory()
+        {
+            Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"WinImageDupDelete.Tests-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path);
+        }
+
+        public string Path { get; }
+
+        public void Dispose()
+        {
+            Directory.Delete(Path, recursive: true);
+        }
+    }
 }

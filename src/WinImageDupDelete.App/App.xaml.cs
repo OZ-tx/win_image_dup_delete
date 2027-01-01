@@ -31,6 +31,10 @@ public partial class App : Application
     /// </summary>
     public App()
     {
+#if DEBUG
+        ScanDiagnostics.Initialize();
+        UnhandledException += (_, args) => ScanDiagnostics.RecordLayoutException("XAML未処理例外", args.Exception);
+#endif
         InitializeComponent();
     }
 

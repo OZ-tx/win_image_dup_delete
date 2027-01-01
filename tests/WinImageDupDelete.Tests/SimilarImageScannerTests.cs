@@ -1,4 +1,6 @@
+using System.Security.Cryptography;
 using WinImageDupDelete.Core.Analysis;
+using WinImageDupDelete.Infrastructure.Analysis;
 
 namespace WinImageDupDelete.Tests;
 
@@ -14,6 +16,104 @@ public sealed class SimilarImageScannerTests
 
         Assert.Equal(firstHash, secondHash);
         Assert.Equal(0, PerceptualHash.GetHammingDistance(firstHash, secondHash));
+    }
+
+    [Fact]
+    public async Task ScanAsync_ExactAndSimilarScansRefreshChangedContentWithUnchangedMetadata()
+    {
+        var root = CreateTemporaryDirectory();
+        var firstPath = Path.Combine(root, "first.jpg");
+        var secondPath = Path.Combine(root, "second.png");
+        File.WriteAllBytes(firstPath, [1, 2, 3]);
+        File.WriteAllBytes(secondPath, [4, 5, 6]);
+        var store = new SqliteAnalysisResultStore(Path.Combine(root, "analysis.db"));
+        store.Initialize();
+        var duplicateScanner = new DuplicateScanner();
+        var similarScanner = new SimilarImageScanner();
+        var vertical = CreateHalfBlackHalfWhiteImage(16);
+        var horizontal = CreateHorizontalBlackHalfWhiteImage(16);
+        var decodeCount = 0;
+
+        Task<byte[]> Decode(string path, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Interlocked.Increment(ref decodeCount);
+            return Task.FromResult(File.ReadAllBytes(path)[0] == 1 ? vertical : horizontal);
+        }
+
+        try
+        {
+            var initialExact = await duplicateScanner.ScanAsync(root, resultStore: store);
+            Assert.Empty(initialExact.Groups);
+            Assert.Empty(initialExact.Issues);
+            var initialSimilar = await similarScanner.ScanAsync(initialExact.ImagePaths, 84, Decode, resultStore: store);
+            Assert.Equal(2, initialSimilar.SuccessfulFileCount);
+            Assert.Empty(initialSimilar.Issues);
+            var originalRecord = store.FindByPaths([secondPath])[secondPath];
+            Assert.NotNull(originalRecord.PerceptualHash);
+
+            var originalTime = File.GetLastWriteTimeUtc(secondPath);
+            var originalLength = new FileInfo(secondPath).Length;
+            File.WriteAllBytes(secondPath, [1, 2, 3]);
+            File.SetLastWriteTimeUtc(secondPath, originalTime);
+            Assert.Equal(originalLength, new FileInfo(secondPath).Length);
+            Assert.Equal(originalTime, File.GetLastWriteTimeUtc(secondPath));
+
+            var refreshedExact = await duplicateScanner.ScanAsync(root, resultStore: store);
+            var exactGroup = Assert.Single(refreshedExact.Groups);
+            Assert.Equal(2, exactGroup.Files.Count);
+            Assert.Empty(refreshedExact.Issues);
+            var afterExact = store.FindByPaths([firstPath, secondPath]);
+            Assert.Null(afterExact[secondPath].PerceptualHash);
+            Assert.Equal(afterExact[firstPath].Sha256, afterExact[secondPath].Sha256);
+            Assert.NotEqual(originalRecord.Sha256, afterExact[secondPath].Sha256);
+            Assert.NotNull(afterExact[firstPath].PerceptualHash);
+
+            var result = await similarScanner.ScanAsync(refreshedExact.ImagePaths, 84, Decode, resultStore: store);
+            var updated = store.FindByPaths([firstPath, secondPath]);
+            Assert.Equal(PerceptualHash.Compute(vertical, 32, 32), updated[secondPath].PerceptualHash);
+            Assert.Equal(updated[firstPath].PerceptualHash, updated[secondPath].PerceptualHash);
+            Assert.NotEqual(originalRecord.PerceptualHash, updated[secondPath].PerceptualHash);
+            Assert.Equal(Convert.ToHexString(SHA256.HashData([1, 2, 3])), updated[secondPath].Sha256);
+            Assert.Equal(3, decodeCount);
+            Assert.Empty(result.Groups);
+            Assert.Equal(2, result.SuccessfulFileCount);
+            Assert.Empty(result.Issues);
+
+            var unchanged = await similarScanner.ScanAsync(refreshedExact.ImagePaths, 84,
+                (_, _) => Task.FromException<byte[]>(new InvalidOperationException("Unchanged images must reuse pHash.")), resultStore: store);
+            Assert.Equal(2, unchanged.SuccessfulFileCount);
+            Assert.Empty(unchanged.Issues);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ScanAsync_CancellationDuringDecodeDoesNotSavePartialAnalysis()
+    {
+        var root = CreateTemporaryDirectory();
+        var path = Path.Combine(root, "image.jpg");
+        File.WriteAllBytes(path, [1, 2, 3]);
+        var store = new SqliteAnalysisResultStore(Path.Combine(root, "analysis.db"));
+        store.Initialize();
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new SimilarImageScanner().ScanAsync(
+                [path], 84, (_, _) =>
+                {
+                    cancellation.Cancel();
+                    return Task.FromResult(CreateHalfBlackHalfWhiteImage(16));
+                }, cancellationToken: cancellation.Token, resultStore: store));
+            Assert.Empty(store.FindByPaths([path]));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     [Fact]
@@ -79,6 +179,108 @@ public sealed class SimilarImageScannerTests
 
             Assert.Contains(progress.Reports, report => report.Stage == "pHash候補グループを整理中" && report.Total == 2);
             Assert.Contains(progress.Reports, report => report.Stage == "類似画像グループを確定中" && report.Total == 0);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ScanAsync_VerifiesContentAndReusesUnchangedPerceptualHashWithoutDecoding()
+    {
+        var root = CreateTemporaryDirectory();
+        var imagePath = Path.Combine(root, "cached.jpg");
+        File.WriteAllBytes(imagePath, [1, 2, 3, 4]);
+        var store = new SqliteAnalysisResultStore(Path.Combine(root, "analysis.db"));
+        store.Initialize();
+        var pixels = CreateHalfBlackHalfWhiteImage(16);
+        var firstResult = await new SimilarImageScanner().ScanAsync(
+            [imagePath],
+            84,
+            (_, _) => Task.FromResult(pixels),
+            hashComputer: new CpuPerceptualHashComputer(),
+            resultStore: store);
+
+        var secondResult = await new SimilarImageScanner().ScanAsync(
+            [imagePath],
+            84,
+            (_, _) => Task.FromException<byte[]>(new InvalidOperationException("Cache hit must not decode the image.")),
+            hashComputer: new CpuPerceptualHashComputer(),
+            resultStore: store);
+
+        Assert.Equal(firstResult.AnalyzedImages, secondResult.AnalyzedImages);
+        Assert.Equal(1, secondResult.SuccessfulFileCount);
+        Assert.Empty(secondResult.Issues);
+        Directory.Delete(root, recursive: true);
+    }
+
+    [Fact]
+    public async Task ScanAsync_ChangedContentWithSameMetadataRecomputesHashesAndSimilarGroups()
+    {
+        var root = CreateTemporaryDirectory();
+        var firstPath = Path.Combine(root, "first.jpg");
+        var secondPath = Path.Combine(root, "second.png");
+        File.WriteAllBytes(firstPath, [1, 2, 3]);
+        File.WriteAllBytes(secondPath, [4, 5, 6]);
+        var store = new SqliteAnalysisResultStore(Path.Combine(root, "analysis.db"));
+        store.Initialize();
+        var vertical = CreateHalfBlackHalfWhiteImage(16);
+        var horizontal = CreateHorizontalBlackHalfWhiteImage(16);
+        var scanner = new SimilarImageScanner();
+        var decodeCount = 0;
+        Task<byte[]> Decode(string path, CancellationToken token)
+        {
+            Interlocked.Increment(ref decodeCount);
+            return Task.FromResult(File.ReadAllBytes(path)[0] == 4 ? horizontal : vertical);
+        }
+
+        try
+        {
+            var first = await scanner.ScanAsync([firstPath, secondPath], 100, Decode, resultStore: store);
+            Assert.Empty(first.Groups);
+            var oldRecord = store.FindByPaths([secondPath])[secondPath];
+            var originalTime = File.GetLastWriteTimeUtc(secondPath);
+            File.WriteAllBytes(secondPath, [7, 8, 9]);
+            File.SetLastWriteTimeUtc(secondPath, originalTime);
+            Assert.Equal(originalTime, File.GetLastWriteTimeUtc(secondPath));
+            Assert.Equal(3, new FileInfo(secondPath).Length);
+
+            var second = await scanner.ScanAsync([firstPath, secondPath], 100, Decode, resultStore: store);
+            Assert.Equal(3, decodeCount);
+            Assert.Equal(2, Assert.Single(second.Groups).Files.Count);
+            Assert.Empty(second.Issues);
+            var updated = store.FindByPaths([secondPath])[secondPath];
+            Assert.Equal(Convert.ToHexString(SHA256.HashData([7, 8, 9])), updated.Sha256);
+            Assert.NotEqual(oldRecord.PerceptualHash, updated.PerceptualHash);
+            Assert.Equal(PerceptualHash.Compute(vertical, 32, 32), updated.PerceptualHash);
+            Assert.Equal(updated.Sha256, second.AnalyzedImages.Single(image => image.File.Path == secondPath).File.Sha256);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ScanAsync_UnreadableCachedImageReportsIssueWithoutReusingHash()
+    {
+        var root = CreateTemporaryDirectory();
+        var path = Path.Combine(root, "cached.jpg");
+        File.WriteAllBytes(path, [1, 2, 3]);
+        var store = new SqliteAnalysisResultStore(Path.Combine(root, "analysis.db"));
+        store.Initialize();
+        try
+        {
+            var scanner = new SimilarImageScanner();
+            await scanner.ScanAsync([path], 84, (_, _) => Task.FromResult(CreateHalfBlackHalfWhiteImage(16)), resultStore: store);
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                var result = await scanner.ScanAsync([path], 84,
+                    (_, _) => Task.FromException<byte[]>(new InvalidOperationException("Must not decode.")), resultStore: store);
+                Assert.Equal(0, result.SuccessfulFileCount);
+                Assert.Equal(path, Assert.Single(result.Issues).Path);
+            }
         }
         finally
         {

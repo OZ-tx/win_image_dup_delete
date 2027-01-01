@@ -1,4 +1,9 @@
-﻿using Microsoft.UI;
+﻿using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security;
+using Microsoft.Data.Sqlite;
+using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -22,14 +27,23 @@ public sealed partial class MainPage : Page
     private const int DefaultSimilarityThresholdPercent = 84;
     private const int MinimumSimilarityThresholdPercent = 1;
     private const int MaximumSimilarityThresholdPercent = 100;
+    private const string BackupOptionsKey = "AnalysisBackupOptions";
+    private const string BackupLastSuccessKey = "AnalysisBackupLastSuccessUtcTicks";
     private readonly DuplicateScanner _scanner = new();
     private readonly SimilarImageScanner _similarImageScanner = new();
     private readonly FileOrganizationService _organizationService = new();
+    private readonly SqliteAnalysisBackupService _backupService;
+    private readonly DispatcherQueueTimer _backupTimer;
+    private IAnalysisResultStore? _analysisResultStore;
+    private string? _analysisCacheWarning;
     private readonly List<ToggleButton> _fileSelections = [];
-    private readonly List<SelectionGroup> _selectionGroups = [];
+    private readonly Dictionary<ToggleButton, ThumbnailLoad> _thumbnailLoads = [];
+    private readonly SemaphoreSlim _thumbnailGate = new(4, 4);
     private readonly List<ScanIssue> _issues = [];
     private IReadOnlyList<DuplicateGroup> _duplicateGroups = [];
     private IReadOnlyList<SimilarImageGroup> _similarGroups = [];
+    private DuplicateSelectionState _selectionState = new([], []);
+    private bool _updatingSelection;
     private int _similarityThresholdPercent = DefaultSimilarityThresholdPercent;
     private bool _useCudaWhenAvailable = true;
     private bool _enableCpuOrbCropSearch;
@@ -37,6 +51,20 @@ public sealed partial class MainPage : Page
     private string? _selectedFolder;
     private string? _destinationFolder;
     private CancellationTokenSource? _scanCancellation;
+    private readonly Dictionary<string, double> _groupScrollOffsets = new(StringComparer.Ordinal);
+    private long _resultGeneration;
+    private bool _isBusy;
+    private bool _dialogOpen;
+    private bool _backupEnabled;
+    private bool _backupInProgress;
+    private int _backupIntervalDays = AnalysisBackupPolicy.DefaultIntervalDays;
+    private DateTimeOffset? _lastSuccessfulBackupUtc;
+    private DateTimeOffset? _lastBackupFailureUtc;
+    private bool _invalidBackupLastSuccess;
+#if DEBUG
+    private string? _lastDisplayedSimilarityStage;
+    private bool _suppressThumbnailsSetting;
+#endif
 
     public MainPage()
     {
@@ -63,15 +91,44 @@ public sealed partial class MainPage : Page
 
         UpdateSimilaritySettingsButton();
 
+#if CACHE_UI_TEST
+        var cacheUiTestRoot = CacheUiTestGuard.GetRoot(Environment.GetCommandLineArgs(), Path.GetTempPath());
+        var databasePath = Path.Combine(cacheUiTestRoot, "analysis.db");
+#else
         var databasePath = LocalAppDataDatabasePath.GetDatabasePath();
-        new SqliteAnalysisResultStore(databasePath).Initialize();
+#endif
+        var analysisResultStore = new SqliteAnalysisResultStore(databasePath);
+        _backupService = new SqliteAnalysisBackupService(databasePath);
         DatabasePathText.Text = $"分析DB: {databasePath}";
+        try
+        {
+            analysisResultStore.Initialize();
+            _analysisResultStore = analysisResultStore;
+        }
+        catch (Exception exception) when (IsAnalysisCacheException(exception))
+        {
+            _analysisCacheWarning = exception.Message;
+            ShowStatus("分析DBを利用できません", $"キャッシュを無効にして続行します。{exception.Message}", InfoBarSeverity.Warning);
+        }
+
+        ClearAnalysisCacheButton.IsEnabled = _analysisResultStore is not null;
+#if !CACHE_UI_TEST
+        LoadBackupSettings();
+#endif
+        _backupTimer = DispatcherQueue.CreateTimer();
+        _backupTimer.Interval = TimeSpan.FromMinutes(1);
+        _backupTimer.Tick += BackupTimer_Tick;
+        Loaded += MainPage_Loaded;
+        Unloaded += MainPage_Unloaded;
 
         var installedMemoryBytes = PhysicalMemoryProvider.TryGetInstalledMemoryBytes();
         var automaticLimitBytes = MemoryLimitPolicy.GetAutomaticLimitBytes(installedMemoryBytes);
         MemoryLimitStatusText.Text = automaticLimitBytes is long limitBytes
             ? $"メモリ上限の初期値: 搭載メモリの10%（{FormatBytes(limitBytes)}）。設定可能な上限: 80%。"
             : "搭載メモリ量を取得できません。手動でメモリ上限を設定するまでスキャンは開始できません。";
+#if CACHE_UI_TEST
+        AttachCacheUiTest(cacheUiTestRoot);
+#endif
     }
 
     private async void ChooseFolderButton_Click(object sender, RoutedEventArgs e)
@@ -83,12 +140,19 @@ public sealed partial class MainPage : Page
             {
                 return;
             }
+            if (_isBusy)
+            {
+                ShowStatus("処理中です", "現在の処理が完了してからフォルダーを選択してください。", InfoBarSeverity.Warning);
+                return;
+            }
 
             _selectedFolder = folder.Path;
             SelectedFolderText.Text = _selectedFolder;
             StartScanButton.IsEnabled = true;
             _duplicateGroups = [];
             _similarGroups = [];
+            _selectionState = new DuplicateSelectionState([], []);
+            ResetResultViews();
             _issues.Clear();
             RenderGroups();
             RenderIssues();
@@ -111,6 +175,11 @@ public sealed partial class MainPage : Page
             {
                 return;
             }
+            if (_isBusy)
+            {
+                ShowStatus("処理中です", "現在の処理が完了してから移動先を選択してください。", InfoBarSeverity.Warning);
+                return;
+            }
 
             _destinationFolder = folder.Path;
             DestinationFolderText.Text = _destinationFolder;
@@ -120,6 +189,305 @@ public sealed partial class MainPage : Page
         {
             ShowStatus("移動先を選択できませんでした", exception.Message, InfoBarSeverity.Error);
         }
+    }
+
+    private void LoadBackupSettings()
+    {
+        var settings = ApplicationData.Current.LocalSettings.Values;
+        var warnings = new List<string>();
+        if (settings.TryGetValue(BackupOptionsKey, out var savedOptions))
+        {
+            if (savedOptions is ApplicationDataCompositeValue options &&
+                options.TryGetValue("Enabled", out var enabledValue) && enabledValue is bool enabled &&
+                options.TryGetValue("IntervalDays", out var intervalValue) && intervalValue is int interval &&
+                interval is >= AnalysisBackupPolicy.MinimumIntervalDays and <= AnalysisBackupPolicy.MaximumIntervalDays)
+            {
+                _backupEnabled = enabled;
+                _backupIntervalDays = interval;
+            }
+            else
+            {
+                warnings.Add("バックアップ設定が不正なため自動バックアップを無効にしました。オプションで再設定してください。");
+            }
+        }
+
+        if (settings.TryGetValue(BackupLastSuccessKey, out var savedLastSuccess))
+        {
+            if (savedLastSuccess is long ticks && ticks >= DateTimeOffset.MinValue.Ticks && ticks <= DateTimeOffset.MaxValue.Ticks)
+            {
+                _lastSuccessfulBackupUtc = new DateTimeOffset(ticks, TimeSpan.Zero);
+            }
+            else
+            {
+                _backupEnabled = false;
+                _invalidBackupLastSuccess = true;
+                warnings.Add("前回のバックアップ日時が不正なため自動バックアップを無効にしました。再設定すると新しいバックアップを作成します。");
+            }
+        }
+
+        if (warnings.Count > 0)
+        {
+            if (_analysisCacheWarning is not null)
+            {
+                warnings.Add($"分析DBを利用できません: {_analysisCacheWarning}");
+            }
+            ShowStatus("バックアップ設定を確認してください", string.Join(" ", warnings), InfoBarSeverity.Warning);
+        }
+    }
+
+    private async void MainPage_Loaded(object sender, RoutedEventArgs e)
+    {
+        _backupTimer.Start();
+        await TryRunScheduledBackupAsync();
+    }
+
+    private void MainPage_Unloaded(object sender, RoutedEventArgs e)
+    {
+        _backupTimer.Stop();
+    }
+
+    private async void BackupTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        await TryRunScheduledBackupAsync();
+    }
+
+    private async Task TryRunScheduledBackupAsync()
+    {
+        if (!_backupEnabled || _isBusy || _dialogOpen || _backupInProgress)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (!AnalysisBackupPolicy.IsDue(true, _backupIntervalDays, _lastSuccessfulBackupUtc, now) ||
+            (_lastBackupFailureUtc is DateTimeOffset failedAt && now >= failedAt && now - failedAt < TimeSpan.FromHours(1)))
+        {
+            return;
+        }
+
+        if (_analysisResultStore is null)
+        {
+            _lastBackupFailureUtc = now;
+            ShowStatus("分析DBをバックアップできません", "分析DBが利用できないため、バックアップを延期しました。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        _backupInProgress = true;
+        SetScanningState(true);
+        ShowStatus("分析DBをバックアップ中", "完了するまでスキャンと整理をお待ちください。", InfoBarSeverity.Informational);
+        string? backupPath = null;
+        try
+        {
+            backupPath = await Task.Run(() => _backupService.CreateBackup(now));
+            var completedAt = DateTimeOffset.UtcNow;
+            ApplicationData.Current.LocalSettings.Values[BackupLastSuccessKey] = completedAt.UtcDateTime.Ticks;
+            _lastSuccessfulBackupUtc = completedAt;
+            _lastBackupFailureUtc = null;
+            ShowStatus("分析DBをバックアップしました", $"保存先: {backupPath}", InfoBarSeverity.Success);
+        }
+        catch (Exception exception) when (IsAnalysisCacheException(exception) || exception is COMException or SecurityException)
+        {
+            _lastBackupFailureUtc = DateTimeOffset.UtcNow;
+            var message = backupPath is null
+                ? exception.Message
+                : $"バックアップは {backupPath} に作成されましたが、日時を保存できませんでした: {exception.Message}";
+            ShowStatus("分析DBをバックアップできませんでした", message, InfoBarSeverity.Warning);
+        }
+        finally
+        {
+            _backupInProgress = false;
+            SetScanningState(false);
+        }
+    }
+
+    private async Task<ContentDialogResult> ShowTrackedDialogAsync(ContentDialog dialog)
+    {
+        if (_dialogOpen)
+        {
+            throw new InvalidOperationException("別のダイアログが開いています。");
+        }
+
+        _dialogOpen = true;
+        try
+        {
+            return await dialog.ShowAsync();
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
+    }
+
+    private async void ClearAnalysisCacheButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy)
+        {
+            ShowStatus("処理中です", "現在の処理が完了してからキャッシュを消去してください。", InfoBarSeverity.Warning);
+            return;
+        }
+        if (_analysisResultStore is null)
+        {
+            ShowStatus("分析DBを利用できません", _analysisCacheWarning ?? "キャッシュを消去できません。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        var confirmation = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "分析キャッシュを消去しますか？",
+            Content = "現在の分析DBからSHA-256とpHashをすべて削除します。バックアップファイルは削除されません。次回スキャンでは再分析します。",
+            PrimaryButtonText = "消去",
+            CloseButtonText = "キャンセル",
+            DefaultButton = ContentDialogButton.Close
+        };
+        if (await ShowTrackedDialogAsync(confirmation) != ContentDialogResult.Primary)
+        {
+            return;
+        }
+        if (_isBusy)
+        {
+            ShowStatus("処理中です", "現在の処理が完了してからキャッシュを消去してください。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        SetScanningState(true);
+        try
+        {
+            var store = _analysisResultStore;
+            var removedCount = await Task.Run(store.DeleteAll);
+            _analysisCacheWarning = null;
+            ShowStatus("分析キャッシュを消去しました", $"{removedCount:N0} 件の記録を削除しました。", InfoBarSeverity.Success);
+        }
+        catch (Exception exception) when (IsAnalysisCacheException(exception))
+        {
+            DisableAnalysisCache(exception);
+        }
+        finally
+        {
+            SetScanningState(false);
+        }
+    }
+
+    private async void OptionsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy)
+        {
+            ShowStatus("処理中です", "現在の処理が完了してからオプションを変更してください。", InfoBarSeverity.Warning);
+            return;
+        }
+        var backupToggle = new ToggleSwitch
+        {
+            Header = "分析DBの自動バックアップ",
+            IsOn = _backupEnabled
+        };
+        var intervalBox = new TextBox
+        {
+            Header = "取得間隔（日）",
+            Text = _backupIntervalDays.ToString(CultureInfo.InvariantCulture),
+            IsEnabled = _backupEnabled
+        };
+        var validationMessage = new TextBlock { Visibility = Visibility.Collapsed, TextWrapping = TextWrapping.Wrap };
+        backupToggle.Toggled += (_, _) =>
+        {
+            intervalBox.IsEnabled = backupToggle.IsOn;
+            if (!backupToggle.IsOn)
+            {
+                validationMessage.Visibility = Visibility.Collapsed;
+            }
+        };
+        intervalBox.TextChanged += (_, _) => validationMessage.Visibility = Visibility.Collapsed;
+#if DEBUG
+        var thumbnailToggle = new ToggleSwitch
+        {
+            Header = "サムネイルを無効化",
+            IsOn = _suppressThumbnailsSetting
+        };
+#endif
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new TextBlock { Text = "バックアップ設定", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        content.Children.Add(backupToggle);
+        content.Children.Add(intervalBox);
+        content.Children.Add(validationMessage);
+        content.Children.Add(new TextBlock
+        {
+            Text = $"保存先: {_backupService.BackupDirectory}\n前回の成功: {(_lastSuccessfulBackupUtc is DateTimeOffset last ? last.ToLocalTime().ToString("g", CultureInfo.CurrentCulture) : "なし")}\nバックアップには画像のパスが含まれます。アプリ稼働中に取得し、自動削除しません。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8
+        });
+#if DEBUG
+        content.Children.Add(new TextBlock { Text = "デバッグ設定", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        content.Children.Add(thumbnailToggle);
+        content.Children.Add(new TextBlock
+        {
+            Text = "設定は次回スキャンから適用されます。サムネイルを無効にしたスキャン結果ではファイル整理を実行できません。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.8
+        });
+#endif
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "オプション",
+            Content = content,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "キャンセル",
+            DefaultButton = ContentDialogButton.Primary
+        };
+        var selectedInterval = _backupIntervalDays;
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            if (!backupToggle.IsOn)
+            {
+                return;
+            }
+            if (!int.TryParse(intervalBox.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var days) ||
+                days is < AnalysisBackupPolicy.MinimumIntervalDays or > AnalysisBackupPolicy.MaximumIntervalDays)
+            {
+                validationMessage.Text = $"取得間隔は {AnalysisBackupPolicy.MinimumIntervalDays}～{AnalysisBackupPolicy.MaximumIntervalDays} 日の整数で入力してください。";
+                validationMessage.Visibility = Visibility.Visible;
+                args.Cancel = true;
+                return;
+            }
+            selectedInterval = days;
+        };
+        if (await ShowTrackedDialogAsync(dialog) != ContentDialogResult.Primary)
+        {
+            return;
+        }
+        if (_isBusy)
+        {
+            ShowStatus("処理中です", "現在の処理が完了してからオプションを変更してください。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        try
+        {
+            var backupOptions = new ApplicationDataCompositeValue
+            {
+                ["Enabled"] = backupToggle.IsOn,
+                ["IntervalDays"] = selectedInterval
+            };
+            ApplicationData.Current.LocalSettings.Values[BackupOptionsKey] = backupOptions;
+            if (_invalidBackupLastSuccess)
+            {
+                ApplicationData.Current.LocalSettings.Values.Remove(BackupLastSuccessKey);
+                _invalidBackupLastSuccess = false;
+            }
+            _backupEnabled = backupToggle.IsOn;
+            _backupIntervalDays = selectedInterval;
+            _lastBackupFailureUtc = null;
+#if DEBUG
+            _suppressThumbnailsSetting = thumbnailToggle.IsOn;
+#endif
+        }
+        catch (Exception exception) when (exception is COMException or InvalidOperationException or UnauthorizedAccessException or SecurityException)
+        {
+            ShowStatus("オプションを保存できませんでした", exception.Message, InfoBarSeverity.Error);
+            return;
+        }
+
+        await TryRunScheduledBackupAsync();
     }
 
     private async void SimilaritySettingsButton_Click(object sender, RoutedEventArgs e)
@@ -195,7 +563,7 @@ public sealed partial class MainPage : Page
             CloseButtonText = "キャンセル",
             DefaultButton = ContentDialogButton.Primary
         };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        if (await ShowTrackedDialogAsync(dialog) != ContentDialogResult.Primary)
         {
             return;
         }
@@ -214,17 +582,29 @@ public sealed partial class MainPage : Page
 
     private async void StartScanButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_isBusy)
+        {
+            ShowStatus("処理中です", "現在の処理が完了してからスキャンしてください。", InfoBarSeverity.Warning);
+            return;
+        }
         if (_selectedFolder is null)
         {
             return;
         }
 
         _scanCancellation = new CancellationTokenSource();
+#if DEBUG
+        _lastDisplayedSimilarityStage = null;
+        ScanDiagnostics.ConfigureThumbnails(_suppressThumbnailsSetting);
+        ScanDiagnostics.Record("スキャン開始", $"threshold={_similarityThresholdPercent}% cuda={_useCudaWhenAvailable} orb={_enableCpuOrbCropSearch} ssim={_enableCpuSsimComparison}");
+#endif
         CudaPerceptualHashComputer? cudaComputer = null;
         string? cudaUnavailableReason = null;
         SetScanningState(true);
         _duplicateGroups = [];
         _similarGroups = [];
+        _selectionState = new DuplicateSelectionState([], []);
+        ResetResultViews();
         _issues.Clear();
         RenderGroups();
         RenderIssues();
@@ -235,8 +615,19 @@ public sealed partial class MainPage : Page
 
         try
         {
-            var progress = new Progress<DuplicateScanProgress>(UpdateProgress);
-            var result = await _scanner.ScanAsync(_selectedFolder, progress, _scanCancellation.Token);
+            if (_analysisResultStore is not null)
+            {
+                _analysisCacheWarning = null;
+            }
+
+            IProgress<DuplicateScanProgress> progress = new Progress<DuplicateScanProgress>(UpdateProgress);
+#if DEBUG
+            progress = ScanDiagnostics.TrackProgress(progress, item => item.Stage);
+#endif
+            var result = await ScanDuplicatesWithCacheFallbackAsync(_selectedFolder, progress, _scanCancellation.Token);
+#if DEBUG
+            ScanDiagnostics.Record("完全一致スキャン完了", $"images={result.DiscoveredImageCount} groups={result.Groups.Count} issues={result.Issues.Count}");
+#endif
             _duplicateGroups = result.Groups;
 
             SimilarImageScanResult? similarityResult = null;
@@ -262,35 +653,34 @@ public sealed partial class MainPage : Page
                 hashComputer = new CpuPerceptualHashComputer();
             }
 
-            var similarityProgress = new Progress<SimilarImageScanProgress>(UpdateSimilarityProgress);
+            IProgress<SimilarImageScanProgress> similarityProgress = new Progress<SimilarImageScanProgress>(UpdateSimilarityProgress);
+#if DEBUG
+            similarityProgress = ScanDiagnostics.TrackProgress(similarityProgress, item => item.Stage);
+#endif
             if (hashComputer is not null)
             {
                 similarityBackendName = hashComputer.BackendName;
                 try
                 {
-                    similarityResult = await _similarImageScanner.ScanAsync(
+                    similarityResult = await ScanSimilarImagesWithCacheFallbackAsync(
                         result.ImagePaths,
-                        _similarityThresholdPercent,
-                        ImagePixelDecoder.Decode32By32RgbaAsync,
                         similarityProgress,
                         _scanCancellation.Token,
                         hashComputer);
                 }
                 catch (Exception exception) when (
-                    hashComputer is CudaPerceptualHashComputer &&
+                    hashComputer is CudaPerceptualHashComputer cudaHashComputer &&
                     exception is CudaException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
                 {
                     cudaUnavailableReason = exception.Message;
-                    cudaComputer.Dispose();
+                    cudaHashComputer.Dispose();
                     cudaComputer = null;
                     if (SimilarityThresholdPolicy.ShouldRunCpuFallback(_similarityThresholdPercent))
                     {
                         hashComputer = new CpuPerceptualHashComputer();
                         similarityBackendName = hashComputer.BackendName;
-                        similarityResult = await _similarImageScanner.ScanAsync(
+                        similarityResult = await ScanSimilarImagesWithCacheFallbackAsync(
                             result.ImagePaths,
-                            _similarityThresholdPercent,
-                            ImagePixelDecoder.Decode32By32RgbaAsync,
                             similarityProgress,
                             _scanCancellation.Token,
                             hashComputer);
@@ -298,11 +688,14 @@ public sealed partial class MainPage : Page
                 }
             }
 
-            if (similarityResult is not null)
+            if (similarityResult is not null &&
+                _similarityThresholdPercent < MaximumSimilarityThresholdPercent)
             {
+#if DEBUG
+                ScanDiagnostics.Record("CPU詳細分析開始", $"images={similarityResult.AnalyzedImages.Count} phashGroups={similarityResult.Groups.Count}");
+#endif
                 var isCpuMode = hashComputer is CpuPerceptualHashComputer;
-                var allowOptionalCpuAnalysis = isCpuMode &&
-                    _similarityThresholdPercent < MaximumSimilarityThresholdPercent;
+                var allowOptionalCpuAnalysis = isCpuMode;
                 var advancedAnalyzer = new CpuAdvancedSimilarityAnalyzer();
                 var advancedResult = await advancedAnalyzer.AnalyzeAsync(
                     similarityResult.AnalyzedImages,
@@ -313,15 +706,31 @@ public sealed partial class MainPage : Page
                         allowOptionalCpuAnalysis && _enableCpuSsimComparison),
                     _scanCancellation.Token,
                     similarityProgress);
+#if DEBUG
+                ScanDiagnostics.Record("CPU詳細分析完了", $"groups={advancedResult.Groups.Count} issues={advancedResult.Issues.Count}");
+#endif
                 similarityResult = similarityResult with { Groups = advancedResult.Groups };
                 _issues.AddRange(advancedResult.Issues);
             }
 
             _similarGroups = similarityResult?.Groups ?? [];
+            _selectionState = new DuplicateSelectionState(_duplicateGroups, _similarGroups);
             _issues.AddRange(result.Issues);
             if (similarityResult is not null)
             {
                 _issues.AddRange(similarityResult.Issues);
+            }
+
+            if (_analysisResultStore is not null && _issues.Count == 0)
+            {
+                try
+                {
+                    _analysisResultStore.RemoveMissingUnderRoot(result.RootPath, result.ImagePaths);
+                }
+                catch (Exception exception) when (IsAnalysisCacheException(exception))
+                {
+                    DisableAnalysisCache(exception);
+                }
             }
 
             var similaritySummary = similarityResult is null
@@ -330,9 +739,15 @@ public sealed partial class MainPage : Page
             ScanSummaryText.Text =
                 $"画像ファイル {result.DiscoveredImageCount:N0} 件、完全一致グループ {result.Groups.Count:N0} 件、" +
                 $"{similaritySummary}、エラー {_issues.Count:N0} 件。";
+#if DEBUG
+            ScanDiagnostics.Record("スキャン結果描画開始");
+#endif
             RenderGroups();
             RenderIssues();
             UpdateMoveButtonState();
+#if DEBUG
+            ScanDiagnostics.Record("スキャン結果描画完了");
+#endif
 
             if (_issues.Count > 0)
             {
@@ -359,14 +774,25 @@ public sealed partial class MainPage : Page
             {
                 ShowStatus("スキャンが完了しました", "整理するファイルの画像カードをクリックしてマークしてください。", InfoBarSeverity.Success);
             }
+
+            if (_analysisCacheWarning is not null)
+            {
+                ShowStatus("分析DBを利用できません", $"キャッシュなしでスキャンしました。{_analysisCacheWarning}", InfoBarSeverity.Warning);
+            }
         }
         catch (OperationCanceledException)
         {
+#if DEBUG
+            ScanDiagnostics.Record("スキャンキャンセル");
+#endif
             ScanSummaryText.Text = "スキャンをキャンセルしました。";
             ShowStatus("スキャンをキャンセルしました", "ファイルの移動や削除は行っていません。", InfoBarSeverity.Informational);
         }
         catch (Exception exception)
         {
+#if DEBUG
+            ScanDiagnostics.Record("スキャン失敗", $"exceptionType={exception.GetType().FullName}");
+#endif
             ScanSummaryText.Text = "スキャンを完了できませんでした。";
             ShowStatus("スキャンに失敗しました", exception.Message, InfoBarSeverity.Error);
         }
@@ -409,11 +835,13 @@ public sealed partial class MainPage : Page
 
     private async void MoveSelectedButton_Click(object sender, RoutedEventArgs e)
     {
-        var selectedFiles = _fileSelections
-            .Where(toggle => toggle.IsChecked == true)
-            .Select(toggle => (DuplicateFile)toggle.Tag)
-            .ToArray();
-        if (selectedFiles.Length == 0 || !SelectionLeavesOneFilePerGroup(selectedFiles))
+        if (_isBusy)
+        {
+            ShowStatus("処理中です", "現在の処理が完了してから整理してください。", InfoBarSeverity.Warning);
+            return;
+        }
+        var selectedFiles = _selectionState.GetSelectedFiles();
+        if (selectedFiles.Count == 0)
         {
             ShowStatus("整理対象を確認してください", "各重複グループから少なくとも1ファイルを残してください。", InfoBarSeverity.Warning);
             return;
@@ -437,13 +865,18 @@ public sealed partial class MainPage : Page
         {
             XamlRoot = XamlRoot,
             Title = "ファイルを整理しますか？",
-            Content = $"選択した {selectedFiles.Length:N0} 件を{operationName}します。各ファイルの内容を再確認してから処理します。",
+            Content = $"選択した {selectedFiles.Count:N0} 件を{operationName}します。各ファイルの内容を再確認してから処理します。",
             PrimaryButtonText = "実行",
             CloseButtonText = "キャンセル",
             DefaultButton = ContentDialogButton.Close
         };
-        if (await confirmation.ShowAsync() != ContentDialogResult.Primary)
+        if (await ShowTrackedDialogAsync(confirmation) != ContentDialogResult.Primary)
         {
+            return;
+        }
+        if (_isBusy)
+        {
+            ShowStatus("処理中です", "現在の処理が完了してから整理してください。", InfoBarSeverity.Warning);
             return;
         }
 
@@ -452,7 +885,7 @@ public sealed partial class MainPage : Page
         var operationErrors = new List<ScanIssue>();
         try
         {
-            for (var index = 0; index < selectedFiles.Length; index++)
+            for (var index = 0; index < selectedFiles.Count; index++)
             {
                 var file = selectedFiles[index];
                 try
@@ -475,7 +908,7 @@ public sealed partial class MainPage : Page
                     operationErrors.Add(new ScanIssue(file.Path, exception.Message));
                 }
 
-                ScanSummaryText.Text = $"整理処理中: {index + 1:N0} / {selectedFiles.Length:N0} 件";
+                ScanSummaryText.Text = $"整理処理中: {index + 1:N0} / {selectedFiles.Count:N0} 件";
             }
         }
         finally
@@ -497,6 +930,8 @@ public sealed partial class MainPage : Page
             })
             .Where(group => group.Files.Count > 1)
             .ToArray();
+        _selectionState = new DuplicateSelectionState(_duplicateGroups, _similarGroups);
+        ResetResultViews();
         _issues.AddRange(operationErrors);
         RenderGroups();
         RenderIssues();
@@ -513,8 +948,76 @@ public sealed partial class MainPage : Page
         }
     }
 
+    private async Task<DuplicateScanResult> ScanDuplicatesWithCacheFallbackAsync(
+        string rootPath,
+        IProgress<DuplicateScanProgress> progress,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await Task.Run(() => _scanner.ScanAsync(rootPath, progress, cancellationToken, _analysisResultStore), cancellationToken);
+        }
+        catch (Exception exception) when (_analysisResultStore is not null && IsAnalysisCacheException(exception))
+        {
+            DisableAnalysisCache(exception);
+            return await Task.Run(() => _scanner.ScanAsync(rootPath, progress, cancellationToken), cancellationToken);
+        }
+    }
+
+    private async Task<SimilarImageScanResult> ScanSimilarImagesWithCacheFallbackAsync(
+        IReadOnlyList<string> imagePaths,
+        IProgress<SimilarImageScanProgress> progress,
+        CancellationToken cancellationToken,
+        IPerceptualHashComputer hashComputer)
+    {
+        try
+        {
+            return await Task.Run(() => _similarImageScanner.ScanAsync(
+                imagePaths,
+                _similarityThresholdPercent,
+                ImagePixelDecoder.Decode32By32RgbaAsync,
+                progress,
+                cancellationToken,
+                hashComputer,
+                _analysisResultStore), cancellationToken);
+        }
+        catch (Exception exception) when (_analysisResultStore is not null && IsAnalysisCacheException(exception))
+        {
+            DisableAnalysisCache(exception);
+            return await Task.Run(() => _similarImageScanner.ScanAsync(
+                imagePaths,
+                _similarityThresholdPercent,
+                ImagePixelDecoder.Decode32By32RgbaAsync,
+                progress,
+                cancellationToken,
+                hashComputer), cancellationToken);
+        }
+    }
+
+    private void DisableAnalysisCache(Exception exception)
+    {
+        _analysisResultStore = null;
+        _analysisCacheWarning = exception.Message;
+        ClearAnalysisCacheButton.IsEnabled = false;
+        ShowStatus("分析DBを利用できません", $"キャッシュなしで続行します。{exception.Message}", InfoBarSeverity.Warning);
+    }
+
+    private static bool IsAnalysisCacheException(Exception exception)
+    {
+        return exception is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException;
+    }
+
     private async Task<Windows.Storage.StorageFolder?> PickFolderAsync()
     {
+        if (_isBusy)
+        {
+            throw new InvalidOperationException("現在の処理が完了してからフォルダーを選択してください。");
+        }
+        if (_dialogOpen)
+        {
+            throw new InvalidOperationException("別のダイアログが開いています。");
+        }
+
         var picker = new FolderPicker();
         picker.FileTypeFilter.Add("*");
         var app = (App)Application.Current;
@@ -524,7 +1027,15 @@ public sealed partial class MainPage : Page
         }
 
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(app.MainWindow));
-        return await picker.PickSingleFolderAsync();
+        _dialogOpen = true;
+        try
+        {
+            return await picker.PickSingleFolderAsync();
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
     }
 
     private void UpdateProgress(DuplicateScanProgress progress)
@@ -538,6 +1049,13 @@ public sealed partial class MainPage : Page
 
     private void UpdateSimilarityProgress(SimilarImageScanProgress progress)
     {
+#if DEBUG
+        if (_lastDisplayedSimilarityStage != progress.Stage)
+        {
+            _lastDisplayedSimilarityStage = progress.Stage;
+            ScanDiagnostics.Record($"進捗をUIへ反映: {progress.Stage}");
+        }
+#endif
         ScanProgressBar.IsIndeterminate = progress.Total == 0;
         ScanProgressBar.Value = progress.Total == 0 ? 0 : progress.Completed * 100d / progress.Total;
         ScanSummaryText.Text = progress.Total == 0
@@ -545,81 +1063,193 @@ public sealed partial class MainPage : Page
             : $"{progress.Stage}: {progress.Completed:N0} / {progress.Total:N0} 件";
     }
 
-    private void RenderGroups()
+    private void ResetResultViews()
     {
-        GroupResultsHost.Children.Clear();
-        SimilarResultsHost.Children.Clear();
-        _fileSelections.Clear();
-        _selectionGroups.Clear();
-        DuplicateGroupsHeading.Text = $"完全一致（{_duplicateGroups.Count:N0} グループ）";
-        SimilarGroupsHeading.Text = $"類似画像候補（{_similarGroups.Count:N0} グループ、最低類似度 {_similarityThresholdPercent}%）";
-
-        foreach (var group in _duplicateGroups)
-        {
-            AddSelectionGroup(
-                GroupResultsHost,
-                group.Files,
-                $"{group.Files.Count:N0} 件 / {FormatBytes(group.SizeBytes)} / SHA-256 {group.Sha256}",
-                null);
-        }
-
-        foreach (var group in _similarGroups)
-        {
-            var averageSimilarity = group.Files.Average(match => match.BestSimilarityPercent);
-            AddSelectionGroup(
-                SimilarResultsHost,
-                group.Files.Select(match => match.File).ToArray(),
-                $"{group.Files.Count:N0} 件 / 最良類似度の平均 {averageSimilarity:0}%（候補間の連結グループ。全ペアがしきい値内とは限りません）",
-                group.Files.ToDictionary(match => match.File.Path, match => $"類似度目安 {match.BestSimilarityPercent}%", StringComparer.OrdinalIgnoreCase));
-        }
-
-        if (_duplicateGroups.Count == 0)
-        {
-            GroupResultsHost.Children.Add(new TextBlock { Text = "完全一致した画像はありません。" });
-        }
-
-        if (_similarGroups.Count == 0)
-        {
-            SimilarResultsHost.Children.Add(new TextBlock { Text = "設定したしきい値以内の類似候補はありません。" });
-        }
-
-        UpdateMoveButtonState();
+        _resultGeneration++;
+        _groupScrollOffsets.Clear();
+        DuplicateResultsScroll.ChangeView(null, 0, null, true);
+        SimilarResultsScroll.ChangeView(null, 0, null, true);
     }
 
-    private void AddSelectionGroup(
-        Panel host,
-        IReadOnlyList<DuplicateFile> files,
-        string description,
-        IReadOnlyDictionary<string, string>? fileDetails)
+    private void RenderGroups()
     {
-        _selectionGroups.Add(new SelectionGroup(files));
-        var cards = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Padding = new Thickness(4) };
-        foreach (var file in files)
+#if DEBUG
+        ScanDiagnostics.Record("グループUI生成開始", $"duplicateGroups={_duplicateGroups.Count} duplicateCards={_duplicateGroups.Sum(group => (long)group.Files.Count)} similarGroups={_similarGroups.Count} similarCards={_similarGroups.Sum(group => (long)group.Files.Count)}");
+#endif
+        GroupResultsHost.ItemsSource = null;
+        SimilarResultsHost.ItemsSource = null;
+        foreach (var card in _fileSelections.ToArray())
         {
-            var detail = fileDetails is not null && fileDetails.TryGetValue(file.Path, out var value)
-                ? value
-                : null;
-            cards.Children.Add(CreateFileCard(file, detail));
+            ReleaseCard(card);
         }
+        DuplicateGroupsHeading.Text = $"完全一致（{_duplicateGroups.Count:N0} グループ）";
+        SimilarGroupsHeading.Text = $"類似画像候補（{_similarGroups.Count:N0} グループ、最低類似度 {_similarityThresholdPercent}%）";
+        NoDuplicateResultsText.Visibility = _duplicateGroups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        NoSimilarResultsText.Visibility = _similarGroups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        DuplicateResultsScroll.Visibility = _duplicateGroups.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        SimilarResultsScroll.Visibility = _similarGroups.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        GroupResultsHost.ItemsSource = _duplicateGroups.ToArray();
+        SimilarResultsHost.ItemsSource = _similarGroups.ToArray();
+        UpdateMoveButtonState();
+#if DEBUG
+        ScanDiagnostics.Record("グループ表示データ設定完了", $"duplicateGroups={_duplicateGroups.Count} similarGroups={_similarGroups.Count}");
+#endif
+    }
 
+    private void ResultGroup_ElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    {
+        var presenter = (ContentPresenter)args.Element;
+        var isExact = ReferenceEquals(sender, GroupResultsHost);
+        if (!isExact && !ReferenceEquals(sender, SimilarResultsHost))
+        {
+            throw new InvalidOperationException("Unknown result group list.");
+        }
+        var realizedGroup = new RealizedGroup($"{(isExact ? "exact" : "similar")}:{args.Index}", _resultGeneration);
+        presenter.Tag = realizedGroup;
+        if (isExact)
+        {
+            var group = _duplicateGroups[args.Index];
+            presenter.Content = CreateSelectionGroup(
+                group.Files.ToArray(),
+                index => group.Files[index],
+                _ => null,
+                $"グループ {args.Index + 1:N0} / {group.Files.Count:N0} 件 / {FormatBytes(group.SizeBytes)} / SHA-256 {group.Sha256}",
+                realizedGroup);
+        }
+        else
+        {
+            var group = _similarGroups[args.Index];
+            var averageSimilarity = group.Files.Average(match => match.BestSimilarityPercent);
+            presenter.Content = CreateSelectionGroup(
+                group.Files.ToArray(),
+                index => group.Files[index].File,
+                index => $"類似度目安 {group.Files[index].BestSimilarityPercent}%",
+                $"グループ {args.Index + 1:N0} / {group.Files.Count:N0} 件 / 最良類似度の平均 {averageSimilarity:0}%（候補間の連結グループ。全ペアがしきい値内とは限りません）",
+                realizedGroup);
+        }
+    }
+
+    private void ResultGroup_ElementClearing(ItemsRepeater sender, ItemsRepeaterElementClearingEventArgs args)
+    {
+        var presenter = (ContentPresenter)args.Element;
+        if (presenter.Tag is RealizedGroup realizedGroup)
+        {
+            if (realizedGroup.Generation == _resultGeneration && !realizedGroup.IsRestoring && realizedGroup.CardScroll is not null)
+            {
+                _groupScrollOffsets[realizedGroup.Key] = realizedGroup.CardScroll.HorizontalOffset;
+            }
+            if (realizedGroup.CardScroll is not null && realizedGroup.RestoreHandler is not null)
+            {
+                realizedGroup.CardScroll.LayoutUpdated -= realizedGroup.RestoreHandler;
+                realizedGroup.RestoreHandler = null;
+            }
+            realizedGroup.IsActive = false;
+            foreach (var card in realizedGroup.Cards.ToArray())
+            {
+                ReleaseCard(card);
+            }
+            realizedGroup.Cards.Clear();
+        }
+        presenter.Content = null;
+        presenter.Tag = null;
+    }
+
+    private Border CreateSelectionGroup(
+        object items,
+        Func<int, DuplicateFile> fileAt,
+        Func<int, string?> detailAt,
+        string description,
+        RealizedGroup realizedGroup)
+    {
+        var cards = new ItemsRepeater
+        {
+            ItemTemplate = (DataTemplate)Resources["VirtualizedResultTemplate"],
+            Layout = new StackLayout { Orientation = Orientation.Horizontal, Spacing = 12 },
+            Margin = new Thickness(4)
+        };
+        cards.ElementPrepared += (_, args) =>
+        {
+            var presenter = (ContentPresenter)args.Element;
+            if (!realizedGroup.IsActive)
+            {
+                return;
+            }
+            var card = CreateFileCard(fileAt(args.Index), detailAt(args.Index));
+            realizedGroup.Cards.Add(card);
+            presenter.Content = card;
+        };
+        cards.ElementClearing += (_, args) =>
+        {
+            var presenter = (ContentPresenter)args.Element;
+            if (presenter.Content is ToggleButton card)
+            {
+                realizedGroup.Cards.Remove(card);
+                ReleaseCard(card);
+            }
+            presenter.Content = null;
+        };
+        cards.ItemsSource = items;
         var groupContent = new StackPanel { Spacing = 8 };
         groupContent.Children.Add(new TextBlock { Text = description, TextWrapping = TextWrapping.Wrap, Opacity = 0.8 });
-        groupContent.Children.Add(new ScrollViewer
+        var cardScroll = new ScrollViewer
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
             HorizontalScrollMode = ScrollMode.Auto,
             VerticalScrollMode = ScrollMode.Disabled,
             Content = cards
-        });
-        host.Children.Add(new Border
+        };
+        realizedGroup.CardScroll = cardScroll;
+        if (_groupScrollOffsets.TryGetValue(realizedGroup.Key, out var savedOffset) && savedOffset > 0)
+        {
+            realizedGroup.IsRestoring = true;
+            EventHandler<object>? restore = null;
+            restore = (_, _) =>
+            {
+                if (!realizedGroup.IsActive)
+                {
+                    cardScroll.LayoutUpdated -= restore;
+                    realizedGroup.RestoreHandler = null;
+                    return;
+                }
+                if (cardScroll.ViewportWidth <= 0 || cardScroll.ExtentWidth <= 0)
+                {
+                    return;
+                }
+
+                cardScroll.LayoutUpdated -= restore;
+                realizedGroup.RestoreHandler = null;
+                realizedGroup.IsRestoring = false;
+                cardScroll.ChangeView(Math.Min(savedOffset, cardScroll.ScrollableWidth), null, null, true);
+            };
+            realizedGroup.RestoreHandler = restore;
+            cardScroll.LayoutUpdated += restore;
+        }
+        cardScroll.ViewChanged += (_, _) =>
+        {
+            if (realizedGroup.IsActive && !realizedGroup.IsRestoring && realizedGroup.Generation == _resultGeneration)
+            {
+                _groupScrollOffsets[realizedGroup.Key] = cardScroll.HorizontalOffset;
+            }
+        };
+        groupContent.Children.Add(cardScroll);
+        return new Border
         {
             BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(12),
             Child = groupContent
-        });
+        };
+    }
+
+    private void ReleaseCard(ToggleButton card)
+    {
+        _fileSelections.Remove(card);
+        if (_thumbnailLoads.Remove(card, out var load))
+        {
+            load.Cancel();
+        }
     }
 
     private ToggleButton CreateFileCard(DuplicateFile file, string? detail)
@@ -643,7 +1273,15 @@ public sealed partial class MainPage : Page
             TextWrapping = TextWrapping.Wrap,
             MaxWidth = 190
         };
-        image.Loaded += async (_, _) => await LoadThumbnailAsync(file, image, placeholder);
+#if DEBUG
+        var suppressThumbnail = ScanDiagnostics.SuppressThumbnails;
+        if (suppressThumbnail)
+        {
+            placeholder.Text = "診断モード: プレビューを無効化しています";
+        }
+#else
+        var suppressThumbnail = false;
+#endif
         preview.Children.Add(image);
         preview.Children.Add(placeholder);
 
@@ -701,30 +1339,70 @@ public sealed partial class MainPage : Page
             Background = new SolidColorBrush(Colors.Transparent),
             BorderThickness = new Thickness(0),
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            VerticalContentAlignment = VerticalAlignment.Stretch
+            VerticalContentAlignment = VerticalAlignment.Stretch,
+            IsEnabled = !_isBusy
         };
+        if (!suppressThumbnail)
+        {
+            var load = new ThumbnailLoad();
+            _thumbnailLoads.Add(toggle, load);
+            image.Loaded += async (_, _) => await load.RunAsync(token => LoadThumbnailAsync(file, image, placeholder, token));
+        }
+        var isSelected = _selectionState.IsSelected(file.Path);
+        toggle.IsChecked = isSelected;
+        SetCardMarkedState(toggle, cardBorder, selectionLabel, isSelected);
         toggle.Checked += (_, _) => SetCardMarkedState(toggle, cardBorder, selectionLabel, true);
         toggle.Unchecked += (_, _) => SetCardMarkedState(toggle, cardBorder, selectionLabel, false);
-        toggle.Checked += FileSelection_Changed;
-        toggle.Unchecked += FileSelection_Changed;
+        toggle.Checked += (sender, args) => FileSelection_Changed(sender, args, selectionLabel);
+        toggle.Unchecked += (sender, args) => FileSelection_Changed(sender, args, selectionLabel);
         _fileSelections.Add(toggle);
         return toggle;
     }
 
-    private async Task LoadThumbnailAsync(DuplicateFile file, Image image, TextBlock placeholder)
+    private async Task LoadThumbnailAsync(DuplicateFile file, Image image, TextBlock placeholder, CancellationToken cancellationToken)
     {
+        var entered = false;
+#if DEBUG
+        ScanDiagnostics.ThumbnailStarted();
+        var thumbnailSucceeded = false;
+        var thumbnailCancelled = false;
+#endif
         try
         {
+            await _thumbnailGate.WaitAsync(cancellationToken);
+            entered = true;
             var storageFile = await StorageFile.GetFileFromPathAsync(file.Path);
+            cancellationToken.ThrowIfCancellationRequested();
             using var stream = await storageFile.OpenReadAsync();
+            cancellationToken.ThrowIfCancellationRequested();
             var bitmap = new BitmapImage { DecodePixelWidth = 320 };
             await bitmap.SetSourceAsync(stream);
+            cancellationToken.ThrowIfCancellationRequested();
             image.Source = bitmap;
             placeholder.Visibility = Visibility.Collapsed;
+#if DEBUG
+            thumbnailSucceeded = true;
+#endif
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+#if DEBUG
+            thumbnailCancelled = true;
+#endif
         }
         catch (Exception exception)
         {
             placeholder.Text = $"プレビューを表示できません\n{exception.Message}";
+        }
+        finally
+        {
+            if (entered)
+            {
+                _thumbnailGate.Release();
+            }
+#if DEBUG
+            ScanDiagnostics.ThumbnailFinished(thumbnailSucceeded, thumbnailCancelled);
+#endif
         }
     }
 
@@ -739,56 +1417,58 @@ public sealed partial class MainPage : Page
             isMarked ? "整理対象にマーク済み" : "整理対象ではありません");
     }
 
-    private void FileSelection_Changed(object sender, RoutedEventArgs e)
+    private void FileSelection_Changed(object sender, RoutedEventArgs e, TextBlock selectionLabel)
     {
-        if (sender is not ToggleButton { Tag: DuplicateFile selectedFile } toggle)
+        if (_updatingSelection || sender is not ToggleButton { Tag: DuplicateFile selectedFile } toggle)
         {
             return;
         }
 
-        if (toggle.IsChecked == true)
+        var requested = toggle.IsChecked == true;
+        if (_selectionState.IsSelected(selectedFile.Path) == requested)
         {
-            var wouldEmptyAGroup = _selectionGroups.Any(group =>
-            {
-                if (!group.Paths.Contains(selectedFile.Path, StringComparer.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-
-                var selectedPaths = _fileSelections
-                    .Where(card => card.IsChecked == true)
-                    .Select(card => ((DuplicateFile)card.Tag).Path)
-                    .Append(selectedFile.Path)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                var selectedCount = group.Paths.Count(selectedPaths.Contains);
-                return !DuplicateSelectionPolicy.LeavesAtLeastOneFile(group.Paths.Count, selectedCount);
-            });
-            if (wouldEmptyAGroup)
-            {
-                toggle.IsChecked = false;
-                ShowStatus("最後の1ファイルは残してください", "各完全一致・類似候補グループから少なくとも1ファイルを残す必要があります。", InfoBarSeverity.Warning);
-                return;
-            }
-
-            foreach (var duplicateToggle in _fileSelections.Where(card =>
-                         string.Equals(((DuplicateFile)card.Tag).Path, selectedFile.Path, StringComparison.OrdinalIgnoreCase)))
-            {
-                if (!ReferenceEquals(duplicateToggle, toggle))
-                {
-                    duplicateToggle.IsChecked = true;
-                }
-            }
+            return;
         }
-        else
+
+        if (!_selectionState.TryToggleSelection(selectedFile.Path, out var blockingGroups))
+        {
+            _updatingSelection = true;
+            try
+            {
+                toggle.IsChecked = !requested;
+            }
+            finally
+            {
+                _updatingSelection = false;
+            }
+            selectionLabel.Text = "選択できません。上部の警告を確認";
+            if (blockingGroups.Count == 0)
+            {
+                ShowStatus("画像を選択できませんでした", "選択情報と表示が一致しません。再スキャンしてください。", InfoBarSeverity.Error);
+            }
+            else
+            {
+                var groupNames = blockingGroups.Select(group =>
+                    $"{(group.Kind == SelectionGroupKind.Exact ? "完全一致" : "類似画像")}グループ {group.GroupNumber:N0}");
+                ShowStatus("最後の1ファイルは残してください", $"{string.Join("、", groupNames)} で全件が選択されるため、このカードは選べません。該当グループに1件以上残してください。", InfoBarSeverity.Warning);
+            }
+            return;
+        }
+
+        _updatingSelection = true;
+        try
         {
             foreach (var duplicateToggle in _fileSelections.Where(card =>
                          !ReferenceEquals(card, toggle) &&
-                         string.Equals(((DuplicateFile)card.Tag).Path, selectedFile.Path, StringComparison.OrdinalIgnoreCase)))
+                         string.Equals(((DuplicateFile)card.Tag).Path, selectedFile.Path, StringComparison.OrdinalIgnoreCase)).ToArray())
             {
-                duplicateToggle.IsChecked = false;
+                duplicateToggle.IsChecked = requested;
             }
         }
-
+        finally
+        {
+            _updatingSelection = false;
+        }
         UpdateMoveButtonState();
     }
 
@@ -799,29 +1479,21 @@ public sealed partial class MainPage : Page
             return;
         }
 
-        var selectedFiles = _fileSelections
-            .Where(toggle => toggle.IsChecked == true)
-            .Select(toggle => (DuplicateFile)toggle.Tag)
-            .DistinctBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        MarkedFilesSummaryText.Text = selectedFiles.Length == 0
+        var selectedFiles = _selectionState.GetSelectedFiles();
+        MarkedFilesSummaryText.Text = selectedFiles.Count == 0
             ? "整理対象はありません。画像カードをクリックして対象をマークしてください。"
-            : $"整理対象: {selectedFiles.Length:N0} 件（各グループに残すファイルがあることを確認してください）";
+            : $"整理対象: {selectedFiles.Count:N0} 件（各グループに残すファイルがあることを確認してください）";
         var targetSelected = OperationModeComboBox.SelectedIndex != 1 || !string.IsNullOrWhiteSpace(_destinationFolder);
-        MoveSelectedButton.IsEnabled = _scanCancellation is null &&
-            selectedFiles.Length > 0 &&
-            targetSelected &&
-            SelectionLeavesOneFilePerGroup(selectedFiles);
-    }
-
-    private bool SelectionLeavesOneFilePerGroup(IReadOnlyCollection<DuplicateFile> selectedFiles)
-    {
-        var selectedPaths = selectedFiles.Select(file => file.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return _selectionGroups.All(group =>
+#if DEBUG
+        if (ScanDiagnostics.SuppressThumbnails)
         {
-            var markedCount = group.Paths.Count(selectedPaths.Contains);
-            return DuplicateSelectionPolicy.LeavesAtLeastOneFile(group.Paths.Count, markedCount);
-        });
+            MarkedFilesSummaryText.Text = "診断モード: プレビュー無効のためファイルの整理は実行できません。";
+            MoveSelectedButton.IsEnabled = false;
+            return;
+        }
+#endif
+        MoveSelectedButton.IsEnabled = _scanCancellation is null &&
+            !_isBusy && selectedFiles.Count > 0 && targetSelected;
     }
 
     private void RenderIssues()
@@ -842,13 +1514,16 @@ public sealed partial class MainPage : Page
 
     private void SetScanningState(bool isScanning)
     {
+        _isBusy = isScanning;
         ChooseFolderButton.IsEnabled = !isScanning;
         StartScanButton.IsEnabled = !isScanning && _selectedFolder is not null;
         CancelScanButton.IsEnabled = isScanning && _scanCancellation is not null;
         OperationModeComboBox.IsEnabled = !isScanning;
         ChooseDestinationButton.IsEnabled = !isScanning && OperationModeComboBox.SelectedIndex == 1;
         SimilaritySettingsButton.IsEnabled = !isScanning;
-        foreach (var toggle in _fileSelections)
+        OptionsButton.IsEnabled = !isScanning;
+        ClearAnalysisCacheButton.IsEnabled = !isScanning && _analysisResultStore is not null;
+        foreach (var toggle in _fileSelections.ToArray())
         {
             toggle.IsEnabled = !isScanning;
         }
@@ -885,12 +1560,15 @@ public sealed partial class MainPage : Page
                 !relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal));
     }
 
-    private sealed record SelectionGroup(IReadOnlyList<string> Paths)
+    private sealed class RealizedGroup(string key, long generation)
     {
-        public SelectionGroup(IReadOnlyList<DuplicateFile> files)
-            : this(files.Select(file => file.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray())
-        {
-        }
+        public string Key { get; } = key;
+        public long Generation { get; } = generation;
+        public bool IsActive { get; set; } = true;
+        public bool IsRestoring { get; set; }
+        public ScrollViewer? CardScroll { get; set; }
+        public EventHandler<object>? RestoreHandler { get; set; }
+        public HashSet<ToggleButton> Cards { get; } = [];
     }
 
     private static string FormatBytes(long bytes)
